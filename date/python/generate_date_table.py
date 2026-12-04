@@ -37,9 +37,41 @@ _ISO_WEEK_REF = pd.Timestamp("2000-01-03")
 _CAL_WEEK_REF = pd.Timestamp("2000-01-02")
 
 
+# English month/weekday names. strftime("%B"/"%b"/"%A"/"%a") follows the
+# process's LC_TIME locale (e.g. "Mai"/"Mittwoch" under German), while the SQL
+# Server and Power Query versions always produce English, so names are mapped
+# from these fixed tables instead.
+_MONTH_NAMES = np.array([
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+])
+_MONTH_SHORT = np.array([m[:3] for m in _MONTH_NAMES])
+# Indexed by pandas weekday: 0=Monday .. 6=Sunday.
+_DAY_NAMES = np.array(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"])
+_DAY_SHORT = np.array([d[:3] for d in _DAY_NAMES])
+
+
+def _named(dates: pd.Series, table: np.ndarray, part: str) -> pd.Series:
+    """Look up an English month (part='month') or weekday (part='weekday') name."""
+    idx = dates.dt.month.to_numpy() - 1 if part == "month" else dates.dt.weekday.to_numpy()
+    return pd.Series(table[idx], index=dates.index, dtype="str")
+
+
+def _month_short(dates: pd.Series) -> pd.Series:
+    return _named(dates, _MONTH_SHORT, "month")
+
+
+def _day_2(dates: pd.Series) -> pd.Series:
+    return dates.dt.day.astype(str).str.zfill(2)
+
+
 def _format_week_date_range(start_dates: pd.Series, end_dates: pd.Series) -> pd.Series:
-    """Format week date ranges as ``'Mon DD - Mon DD, YYYY'``."""
-    return start_dates.dt.strftime("%b %d") + " - " + end_dates.dt.strftime("%b %d, %Y")
+    """Format week date ranges as ``'Mon DD - Mon DD, YYYY'`` (English, any locale)."""
+    return (
+        _month_short(start_dates) + " " + _day_2(start_dates) + " - "
+        + _month_short(end_dates) + " " + _day_2(end_dates) + ", "
+        + end_dates.dt.year.astype(str)
+    )
 
 
 # =====================================================================
@@ -90,13 +122,13 @@ def _add_calendar_columns(df: pd.DataFrame, *, as_of: pd.Timestamp) -> pd.DataFr
     df["Day"] = day.astype(np.int32)
     df["Quarter"] = df["Date"].dt.quarter.astype(np.int32)
 
-    df["MonthName"] = df["Date"].dt.strftime("%B")
-    df["MonthShort"] = df["Date"].dt.strftime("%b")
-    df["DayName"] = df["Date"].dt.strftime("%A")
-    df["DayShort"] = df["Date"].dt.strftime("%a")
+    df["MonthName"] = _named(df["Date"], _MONTH_NAMES, "month")
+    df["MonthShort"] = _named(df["Date"], _MONTH_SHORT, "month")
+    df["DayName"] = _named(df["Date"], _DAY_NAMES, "weekday")
+    df["DayShort"] = _named(df["Date"], _DAY_SHORT, "weekday")
     df["DayOfYear"] = df["Date"].dt.dayofyear.astype(np.int32)
 
-    df["MonthYear"] = df["Date"].dt.strftime("%b %Y")
+    df["MonthYear"] = df["MonthShort"] + " " + year.astype(str)
     df["MonthYearKey"] = (df["Year"].astype(int) * 100 + df["Month"].astype(int)).astype(np.int32)
 
     df["YearQuarterKey"] = (df["Year"].astype(int) * 10 + df["Quarter"].astype(int)).astype(np.int32)
@@ -178,28 +210,16 @@ def _add_calendar_columns(df: pd.DataFrame, *, as_of: pd.Timestamp) -> pd.DataFr
                 lambda d: (d + pd.offsets.MonthEnd(0)).normalize()
             )
 
-    # Next/Previous Business Day (strict: excludes the current date)
-    biz_dates = df.loc[df["IsBusinessDay"] == 1, "Date"].to_numpy(dtype="datetime64[D]")
-    date_vals = df["Date"].to_numpy(dtype="datetime64[D]")
-
-    if biz_dates.size > 0:
-        idx_next = np.searchsorted(biz_dates, date_vals, side="right")
-        idx_prev = np.searchsorted(biz_dates, date_vals, side="left") - 1
-
-        next_bd = date_vals.copy()
-        prev_bd = date_vals.copy()
-
-        ok_next = idx_next < biz_dates.size
-        ok_prev = idx_prev >= 0
-
-        next_bd[ok_next] = biz_dates[idx_next[ok_next]]
-        prev_bd[ok_prev] = biz_dates[idx_prev[ok_prev]]
-
-        df["NextBusinessDay"] = pd.to_datetime(next_bd).normalize()
-        df["PreviousBusinessDay"] = pd.to_datetime(prev_bd).normalize()
-    else:
-        df["NextBusinessDay"] = df["Date"]
-        df["PreviousBusinessDay"] = df["Date"]
+    # Next/Previous Business Day (strict: excludes the current date). Derived
+    # from the weekday, not by searching the rows present, so the first and last
+    # rows get their real neighbours instead of the date itself (e.g. a table
+    # ending on a Friday reports the following Monday).
+    dow = df["DayOfWeek"].to_numpy()
+    next_step = np.select([dow == 5, dow == 6], [3, 2], default=1)    # Fri->Mon, Sat->Mon
+    prev_step = np.select([dow == 0, dow == 1], [2, 3], default=1)    # Sun->Fri, Mon->Fri
+    # astype keeps the Date column's datetime unit (adding a timedelta can widen it).
+    df["NextBusinessDay"] = (df["Date"] + pd.to_timedelta(next_step, unit="D")).astype(df["Date"].dtype)
+    df["PreviousBusinessDay"] = (df["Date"] - pd.to_timedelta(prev_step, unit="D")).astype(df["Date"].dtype)
 
     # As-of relative columns
     df["IsToday"] = (df["Date"] == as_of).astype(bool)
@@ -276,8 +296,8 @@ def _add_fiscal_columns(
     df["FiscalQuarterLabel"] = (
         "Q" + df["FiscalQuarterNumber"].astype(str) + " FY" + fiscal_year_end.astype(str)
     )
-    df["FiscalMonthName"] = df["Date"].dt.strftime("%B")
-    df["FiscalMonthShort"] = df["Date"].dt.strftime("%b")
+    df["FiscalMonthName"] = _named(df["Date"], _MONTH_NAMES, "month")
+    df["FiscalMonthShort"] = _named(df["Date"], _MONTH_SHORT, "month")
 
     df["FiscalMonthIndex"] = (
         df["FiscalYearStartYear"].astype(int) * 12 + df["FiscalMonthNumber"].astype(int)
@@ -331,28 +351,25 @@ def _add_fiscal_columns(
         df["Date"] - df["FiscalYearStartDate"]
     ).dt.days.add(1).astype(np.int32)
 
-    # Fiscal offsets relative to as_of
-    asof_mask = df["Date"] == as_of
-    asof_idx = df.index[asof_mask]
+    # Fiscal offsets relative to as_of. The as-of reference values are computed
+    # from the date itself (same formulas as the columns above), so as_of does
+    # not have to be a row of the table.
+    as_of_fy_start_year = as_of.year if as_of.month >= fy_start_month else as_of.year - 1
+    as_of_fiscal_month = ((as_of.month - fy_start_month + 12) % 12) + 1
+    as_of_fiscal_quarter = (as_of_fiscal_month - 1) // 3 + 1
+    as_of_fiscal_month_index = as_of_fy_start_year * 12 + as_of_fiscal_month
+    as_of_fiscal_quarter_index = as_of_fy_start_year * 4 + as_of_fiscal_quarter
+    as_of_fiscal_year = as_of_fy_start_year + fy_end_add
 
-    if len(asof_idx) > 0:
-        _asof = df.loc[asof_idx[0]]
-        as_of_fiscal_month_index = int(_asof["FiscalMonthIndex"])
-        as_of_fiscal_quarter_index = int(_asof["FiscalQuarterIndex"])
-        as_of_fiscal_year = int(_asof["FiscalYear"])
-        df["FiscalMonthOffset"] = (
-            df["FiscalMonthIndex"].astype(int) - as_of_fiscal_month_index
-        ).astype(np.int32)
-        df["FiscalQuarterOffset"] = (
-            df["FiscalQuarterIndex"].astype(int) - as_of_fiscal_quarter_index
-        ).astype(np.int32)
-        df["FiscalYearOffset"] = (
-            df["FiscalYear"].astype(int) - as_of_fiscal_year
-        ).astype(np.int32)
-    else:
-        df["FiscalMonthOffset"] = np.int32(0)
-        df["FiscalQuarterOffset"] = np.int32(0)
-        df["FiscalYearOffset"] = np.int32(0)
+    df["FiscalMonthOffset"] = (
+        df["FiscalMonthIndex"].astype(int) - as_of_fiscal_month_index
+    ).astype(np.int32)
+    df["FiscalQuarterOffset"] = (
+        df["FiscalQuarterIndex"].astype(int) - as_of_fiscal_quarter_index
+    ).astype(np.int32)
+    df["FiscalYearOffset"] = (
+        df["FiscalYear"].astype(int) - as_of_fiscal_year
+    ).astype(np.int32)
 
     return df
 
@@ -421,6 +438,25 @@ def _weeks_in_periods(quarter_week_type: str) -> Tuple[int, int, int]:
     return (5, 4, 4)
 
 
+# Weekly fiscal years computed, as in usp_DateTable (which builds years
+# 3..9998 and keeps those with a following year to end them).
+_FW_MIN_YEAR = 3
+_FW_MAX_YEAR = 9997
+
+
+def _normalize_weekly_settings(cfg: WeeklyFiscalConfig) -> Tuple[str, str]:
+    """Return the (weekly_type, quarter_week_type) actually used for the calculations.
+
+    Invalid values fall back to "Last" / "445", like usp_DateTable, and the
+    WeeklyFiscalSystem label reports these normalized values, not the raw input.
+    """
+    weekly_type = "Nearest" if str(cfg.weekly_type or "").strip().upper() == "NEAREST" else "Last"
+    qwt = str(cfg.quarter_week_type or "").strip()
+    if qwt not in {"445", "454", "544"}:
+        qwt = "445"
+    return weekly_type, qwt
+
+
 def _add_weekly_fiscal_columns(
     df: pd.DataFrame,
     *,
@@ -434,15 +470,23 @@ def _add_weekly_fiscal_columns(
     first_fiscal_month = _clamp_month(first_fiscal_month)
 
     fdow = int(cfg.first_day_of_week) % 7
-    weekly_type = str(cfg.weekly_type or "Last").strip().title()
-    qwt = str(cfg.quarter_week_type or "445").strip()
+    weekly_type, qwt = _normalize_weekly_settings(cfg)
     tsy = 1 if int(cfg.type_start_fiscal_year) != 0 else 0
 
     w1, w2, _w3 = _weeks_in_periods(qwt)
 
-    start_year = int(df["Date"].dt.year.min())
-    end_year = int(df["Date"].dt.year.max())
-    year_span = range(start_year - 1, end_year + 2)
+    # Fiscal years to compute. Must cover every table date (a date can sit in
+    # the FW year before or after its calendar year), the FW year BEFORE the
+    # first one in the table (Q1 rows read its 52/53-week length for
+    # FWDatePreviousMonth/Quarter; with a Nov/Dec fiscal start and start-year
+    # labels, January rows are already in FW year start_year - 1), and the
+    # as-of date's FW year (offsets are measured from it even when as_of is
+    # outside the table). Limited to FW years _FW_MIN_YEAR.._FW_MAX_YEAR, the
+    # same range usp_DateTable computes: year 9998+ would need a 10000-01-01
+    # boundary, which pd.Timestamp cannot build (e.g. an as-of of 9999-12-31).
+    start_year = min(int(df["Date"].dt.year.min()), as_of.year)
+    end_year = max(int(df["Date"].dt.year.max()), as_of.year)
+    year_span = range(max(start_year - 2, _FW_MIN_YEAR), min(end_year + 1, _FW_MAX_YEAR) + 1)
 
     bounds: Dict[int, Tuple[pd.Timestamp, pd.Timestamp]] = {}
     for y in year_span:
@@ -467,19 +511,14 @@ def _add_weekly_fiscal_columns(
     ok = (pos >= 0) & (dates <= ends[pos_clip])
     fw_year[ok] = years_sorted[pos[ok]]
 
-    # Fallback for dates outside all computed weekly-fiscal year boundaries
-    n_fallback = int((fw_year < 0).sum())
-    if n_fallback:
-        print(
-            f"  Warning: {n_fallback} date(s) outside weekly fiscal boundaries, "
-            "using month-based fallback"
+    # year_span covers every table date unless the table reaches the ends of
+    # the supported range; fail clearly rather than emit wrong fiscal numbers.
+    if (fw_year < 0).any():
+        first_bad = pd.Timestamp(dates[fw_year < 0][0]).date()
+        raise ValueError(
+            f"Weekly fiscal columns cover fiscal years {_FW_MIN_YEAR}-{_FW_MAX_YEAR} only; "
+            f"{first_bad} is outside them. Narrow the date range or disable weekly fiscal."
         )
-        fy_start_year = np.where(
-            df["Month"] >= first_fiscal_month, df["Year"], df["Year"] - 1
-        ).astype(int)
-        fy_end_add = 0 if first_fiscal_month == 1 else 1
-        fy_end_year = (fy_start_year + fy_end_add).astype(int)
-        fw_year = np.where(fw_year < 0, fy_end_year, fw_year).astype(np.int32)
 
     fw_year_s = pd.Series(fw_year.astype(np.int32), index=df.index, name="FWYearNumber")
     fw_year_label = "FY " + fw_year_s.astype(str)
@@ -523,7 +562,7 @@ def _add_weekly_fiscal_columns(
     sun0 = (df["Date"].dt.weekday + 1) % 7
     pos0 = (sun0 - fdow) % 7
     week_day_num = (pos0 + 1).astype(np.int32)
-    week_day_name_short = df["Date"].dt.strftime("%a")
+    week_day_name_short = _named(df["Date"], _DAY_SHORT, "weekday")
 
     fw_start_week = (
         df["Date"] - pd.to_timedelta(week_day_num - 1, unit="D")
@@ -672,8 +711,9 @@ def _add_weekly_fiscal_columns(
     fw_month_mid = fw_start_month + pd.to_timedelta(
         pd.Series(fw_month_days, index=df.index) // 2, unit="D"
     )
-    fw_month_label = "FM " + fw_month_mid.dt.strftime("%b") + " - " + y
-    fw_year_month_label = "FM " + fw_month_mid.dt.strftime("%b %Y")
+    fw_month_mid_short = _month_short(fw_month_mid)
+    fw_month_label = "FM " + fw_month_mid_short + " - " + y
+    fw_year_month_label = "FM " + fw_month_mid_short + " " + fw_month_mid.dt.year.astype(str)
 
     new_cols = pd.DataFrame(
         {
@@ -719,33 +759,37 @@ def _add_weekly_fiscal_columns(
 
     df = pd.concat([df, new_cols], axis=1)
 
-    # Weekly fiscal offsets relative to as_of
-    asof_mask = df["Date"] == as_of
-    asof_idx = df.index[asof_mask]
-
-    if len(asof_idx) > 0:
-        _asof = df.loc[asof_idx[0]]
-        as_of_fw_year_week_index = int(_asof["FWWeekIndex"])
-        as_of_fw_year_month_index = int(_asof["FWMonthIndex"])
-        as_of_fw_year_quarter_index = int(_asof["FWQuarterIndex"])
-
-        df = df.assign(
-            FWWeekOffset=(
-                df["FWWeekIndex"].astype(int) - as_of_fw_year_week_index
-            ).astype(np.int32),
-            FWMonthOffset=(
-                df["FWMonthIndex"].astype(int) - as_of_fw_year_month_index
-            ).astype(np.int32),
-            FWQuarterOffset=(
-                df["FWQuarterIndex"].astype(int) - as_of_fw_year_quarter_index
-            ).astype(np.int32),
-        )
+    # Weekly fiscal offsets relative to as_of. The as-of indexes are computed
+    # from the as-of date with the same formulas as the columns above (its FW
+    # year is in `bounds`, see year_span), so as_of need not be a table row.
+    # The week offset needs no FW year. An as-of outside the supported FW years
+    # (e.g. 9999-12-31) has no FW month/quarter: those two offsets are then
+    # <NA> (nullable Int32), as usp_DateTable returns NULL.
+    as_of_fw_year_week_index = (as_of - first_week_reference).days // 7 + 1
+    as_of_fw_year = next((y for y, (s, e) in bounds.items() if s <= as_of <= e), None)
+    if as_of_fw_year is not None:
+        as_of_week = (as_of - bounds[as_of_fw_year][0]).days // 7 + 1
+        as_of_quarter = 4 if as_of_week > 52 else (as_of_week + 12) // 13
+        as_of_week_in_q = 14 if as_of_week > 52 else as_of_week - 13 * (as_of_quarter - 1)
+        as_of_m_in_q = 1 if as_of_week_in_q <= w1 else (2 if as_of_week_in_q <= w1 + w2 else 3)
+        as_of_month = (as_of_quarter - 1) * 3 + as_of_m_in_q
+        fw_month_offset = (
+            df["FWMonthIndex"].astype(int) - (as_of_fw_year * 12 - 1 + as_of_month)
+        ).astype(np.int32)
+        fw_quarter_offset = (
+            df["FWQuarterIndex"].astype(int) - (as_of_fw_year * 4 - 1 + as_of_quarter)
+        ).astype(np.int32)
     else:
-        df = df.assign(
-            FWWeekOffset=np.int32(0),
-            FWMonthOffset=np.int32(0),
-            FWQuarterOffset=np.int32(0),
-        )
+        fw_month_offset = pd.Series(pd.NA, index=df.index, dtype="Int32")
+        fw_quarter_offset = pd.Series(pd.NA, index=df.index, dtype="Int32")
+
+    df = df.assign(
+        FWWeekOffset=(
+            df["FWWeekIndex"].astype(int) - as_of_fw_year_week_index
+        ).astype(np.int32),
+        FWMonthOffset=fw_month_offset,
+        FWQuarterOffset=fw_quarter_offset,
+    )
 
     return df
 
@@ -877,7 +921,8 @@ def generate_date_table(
         Month the fiscal year begins (1-12).  1 = calendar year.
     as_of_date : str, optional
         Reference date for relative columns (IsToday, offsets).
-        Defaults to *end_date*.
+        Defaults to *end_date*. It may lie outside the table's range:
+        offsets are measured from it as given (as in usp_DateTable).
     include_calendar : bool
         Include as-of relative flags and offsets (default True).
     include_iso : bool
@@ -898,13 +943,10 @@ def generate_date_table(
     dates = pd.date_range(start_ts, end_ts, freq="D")
     df = pd.DataFrame({"Date": dates})
 
+    # Not clamped to the table range: every as-of reference value is computed
+    # from the date itself, so an as-of outside the table (e.g. today, for a
+    # historical table) gives the same offsets as usp_DateTable.
     as_of = _safe_parse_as_of(as_of_date, fallback=end_ts)
-    if as_of < start_ts:
-        print(f"  Warning: as_of_date {as_of.date()} before start, clamping to {start_ts.date()}")
-        as_of = start_ts
-    elif as_of > end_ts:
-        print(f"  Warning: as_of_date {as_of.date()} after end, clamping to {end_ts.date()}")
-        as_of = end_ts
 
     fy_start_month = _clamp_month(fiscal_start_month)
     wf_cfg = weekly_fiscal_cfg or WeeklyFiscalConfig()
@@ -921,11 +963,10 @@ def generate_date_table(
         )
 
     # Weekly fiscal system label (visible config sanity check)
+    # (reports the normalized settings actually used, not the raw input)
     if wf_cfg.enabled:
-        df["WeeklyFiscalSystem"] = (
-            f"Weekly ({wf_cfg.quarter_week_type} "
-            f"{str(wf_cfg.weekly_type).strip().title()})"
-        )
+        wf_type, wf_qwt = _normalize_weekly_settings(wf_cfg)
+        df["WeeklyFiscalSystem"] = f"Weekly ({wf_qwt} {wf_type})"
 
     # Select and order columns
     target_cols = _resolve_columns(

@@ -426,6 +426,23 @@ WHERE t.FWMonthOffset   IS NULL OR t.FWMonthOffset   <> t.FWMonthIndex   - a.FWM
    OR t.FWWeekOffset    IS NULL OR t.FWWeekOffset    <> t.FWWeekIndex    - a.FWWeekIndex
 HAVING COUNT(*) > 0;
 
+-- E.I2: an @AsOfDate whose FW year is past the supported range (FW 9998 for
+--       9997-12-31 with a July start and end-year labels) has no FW month or
+--       quarter: those offsets must be NULL, not measured from FW 9997's start.
+EXEC dbo.usp_DateTable
+    @StartDate='2024-01-01', @EndDate='2024-01-07', @AsOfDate='9997-12-31',
+    @FiscalStartMonth=7, @IncludeWeeklyFiscal=1, @TypeStartFiscalYear=1,
+    @ColumnNamingStyle='PascalCase', @OutputTable='dbo.DimDate_Test';
+INSERT INTO #Fail
+SELECT 'E.I2: FW month/quarter offsets NULL for an as-of past the FW range',
+       CONCAT('non-NULL month offsets=', SUM(CASE WHEN FWMonthOffset IS NOT NULL THEN 1 ELSE 0 END),
+              ' non-NULL quarter offsets=', SUM(CASE WHEN FWQuarterOffset IS NOT NULL THEN 1 ELSE 0 END),
+              ' NULL week offsets=', SUM(CASE WHEN FWWeekOffset IS NULL THEN 1 ELSE 0 END))
+FROM dbo.DimDate_Test
+HAVING SUM(CASE WHEN FWMonthOffset   IS NOT NULL THEN 1 ELSE 0 END) > 0
+    OR SUM(CASE WHEN FWQuarterOffset IS NOT NULL THEN 1 ELSE 0 END) > 0
+    OR SUM(CASE WHEN FWWeekOffset    IS NULL     THEN 1 ELSE 0 END) > 0;
+
 ---------------------------------------------------------------------
 -- CONFIG F: weekly fiscal over > 200 years (a recursive CTE capped at
 --           MAXRECURSION 200 used to fail here with error 530).
@@ -474,13 +491,27 @@ END;
 
 -- G2: long table names still get their primary key (the generated constraint
 --     name used to overflow 128 characters, so QUOTENAME returned NULL and the
---     ALTER TABLE silently did nothing).
-DECLARE @longName nvarchar(200) = N'dbo.' + REPLICATE(N'L', 124);
+--     ALTER TABLE silently did nothing). A second long name sharing the same
+--     first 120 characters must get a different constraint name, not collide.
+DECLARE @longName  nvarchar(200) = N'dbo.' + REPLICATE(N'L', 124);
+DECLARE @longName2 nvarchar(200) = N'dbo.' + REPLICATE(N'L', 123) + N'M';
+IF OBJECT_ID(@longName)  IS NOT NULL EXEC (N'DROP TABLE ' + @longName);
+IF OBJECT_ID(@longName2) IS NOT NULL EXEC (N'DROP TABLE ' + @longName2);
 EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
     @OutputTable=@longName;
 IF NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(@longName) AND type = 'PK')
     INSERT INTO #Fail VALUES ('G2: long @OutputTable name gets a primary key', 'no PK created');
-IF OBJECT_ID(@longName) IS NOT NULL EXEC (N'DROP TABLE ' + @longName);
+BEGIN TRY
+    EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
+        @OutputTable=@longName2;
+    IF NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(@longName2) AND type = 'PK')
+        INSERT INTO #Fail VALUES ('G2: second long name with same prefix gets its own PK', 'no PK created');
+END TRY
+BEGIN CATCH
+    INSERT INTO #Fail VALUES ('G2: second long name with same prefix gets its own PK', 'error: ' + ERROR_MESSAGE());
+END CATCH;
+IF OBJECT_ID(@longName)  IS NOT NULL EXEC (N'DROP TABLE ' + @longName);
+IF OBJECT_ID(@longName2) IS NOT NULL EXEC (N'DROP TABLE ' + @longName2);
 
 -- G3: a failed rebuild must leave the existing table untouched. An object
 --     already named like the PK constraint makes the final ALTER fail AFTER the

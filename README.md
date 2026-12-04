@@ -22,7 +22,7 @@ date-time-tables/
 │   ├── power-query/
 │   │   ├── functions/       # Modular building blocks + orchestrator
 │   │   └── fn_DateTable.pq  # Standalone (all logic in one file)
-│   └── tests/               # SQL vs Python parity tests (pytest)
+│   └── tests/               # Python generator + SQL vs Python parity tests (pytest)
 └── time/
     ├── python/              # Standalone Python generator
     ├── sql-server/          # T-SQL stored procedure

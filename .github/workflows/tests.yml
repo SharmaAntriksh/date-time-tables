@@ -67,5 +67,5 @@ jobs:
       - name: T-SQL regression tests
         run: $SQLCMD -d TestDB -i date/sql-server/tests/test_usp_DateTable.sql
 
-      - name: SQL vs Python parity tests
-        run: pytest -q date/tests/test_parity.py
+      - name: Python generator and SQL vs Python parity tests
+        run: pytest -q date/tests

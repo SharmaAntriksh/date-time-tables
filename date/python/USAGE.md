@@ -47,7 +47,7 @@ Then run:
 python generate_date_table.py
 ```
 
-The table is written to `OUTPUT_DIR/dates.parquet` (or `dates.csv`). An `AS_OF_DATE` outside the date range is clamped to the nearest end of the range, with a warning.
+The table is written to `OUTPUT_DIR/dates.parquet` (or `dates.csv`). An `AS_OF_DATE` may lie outside the date range: every offset and `Is...` flag is still measured from that date (as `usp_DateTable` does), so the table simply has no `IsToday` row. Weekly fiscal years are computed for FW years 3-9997 only: for an as-of beyond them (e.g. `9999-12-31`) `FWMonthOffset` and `FWQuarterOffset` are `<NA>`, as `usp_DateTable` returns NULL. Month and day names are always English, whatever the machine's locale, and `NextBusinessDay`/`PreviousBusinessDay` are the next/previous Monday-Friday even on the first and last rows of the table.
 
 ### Programmatic use
 

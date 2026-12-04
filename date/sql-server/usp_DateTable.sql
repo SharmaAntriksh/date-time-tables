@@ -747,7 +747,10 @@ PARAMETERS:
 
         DECLARE @AsOfFWYearNumber int = (
             SELECT FWYear FROM #usp_DateTable_FWBounds WHERE @AsOfDate >= FWStart AND @AsOfDate <= FWEnd);
-        IF @AsOfFWYearNumber IS NULL SET @AsOfFWYearNumber = YEAR(@AsOfDate);
+        -- The bounds always include the as-of date's FW year, except at the ends
+        -- of the supported range (FW years 3..9997, e.g. @AsOfDate = 9999-12-31).
+        -- There it stays NULL, so FWMonthOffset/FWQuarterOffset are NULL rather
+        -- than measured from the wrong year's start. FWWeekOffset needs no year.
 
         DECLARE @AsOfFWStart date = (SELECT FWStart FROM #usp_DateTable_FWBounds WHERE FWYear = @AsOfFWYearNumber);
         DECLARE @AsOfFWDayOfYear int = DATEDIFF(DAY, @AsOfFWStart, @AsOfDate) + 1;
@@ -1173,8 +1176,15 @@ PARAMETERS:
 
         -- Constraint names are limited to 128 characters ('PK_' + name + '_Date'
         -- would overflow for long table names and QUOTENAME would return NULL,
-        -- silently skipping the key), so truncate the table-name part.
-        DECLARE @pkName sysname = N'PK_' + LEFT(@ObjName, 120) + N'_Date';
+        -- silently skipping the key). For names that would not fit, keep the
+        -- first 100 characters plus a hash of the full name, so two long names
+        -- with the same prefix still get different constraint names.
+        DECLARE @pkName sysname = CASE
+            WHEN LEN(@ObjName) <= 120 THEN N'PK_' + @ObjName + N'_Date'
+            ELSE N'PK_' + LEFT(@ObjName, 100) + N'_'
+                 + CONVERT(nvarchar(16), CONVERT(char(16), HASHBYTES('SHA2_256', @ObjName), 2))
+                 + N'_Date'
+        END;
 
         -- Replace the table atomically: if the build fails, the existing table
         -- is left untouched. Nest inside a caller's transaction via a savepoint.
