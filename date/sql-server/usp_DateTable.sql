@@ -20,7 +20,9 @@
         @ColumnNamingStyle    nvarchar(20)- 'Spaced' (default) or 'PascalCase'
         @OutputTable          nvarchar(256)- NULL (default) returns result set;
                                              if set, creates a persistent table (e.g. 'dbo.DateTable').
-                                             Drops and recreates if the table already exists.
+                                             Drops and recreates if the table already exists
+                                             (in one transaction). Use 'Table' or 'Schema.Table';
+                                             database-qualified names are rejected.
 
     Usage:
         -- Return as result set:
@@ -127,6 +129,7 @@ PARAMETERS:
     @OutputTable          nvarchar = NULL    NULL returns result set; set to create
                                              a persistent table (e.g. ''dbo.DimDate'').
                                              Drops and recreates if the table already exists.
+                                             Use ''Table'' or ''Schema.Table'' (no database part).
     @Help                 bit = 0       1 to show this help text
 ';
         RETURN;
@@ -174,6 +177,15 @@ PARAMETERS:
         RETURN;
     END;
 
+    -- Only 'Table' or 'Schema.Table' are supported. A database or server part
+    -- ('Db.dbo.Tbl') would otherwise be ignored and the same-named table in the
+    -- CURRENT database dropped and replaced, so reject it rather than guess.
+    IF PARSENAME(@OutputTable, 3) IS NOT NULL
+    BEGIN
+        RAISERROR(N'Invalid @OutputTable name: %s. Use ''Table'' or ''Schema.Table'' and run the procedure in the target database.', 16, 1, @OutputTable);
+        RETURN;
+    END;
+
     ---------------------------------------------------------------------------
     -- Parameter normalization
     ---------------------------------------------------------------------------
@@ -204,15 +216,20 @@ PARAMETERS:
     DECLARE @AsOfCalMonthIndex   int = YEAR(@AsOfDate) * 12 + MONTH(@AsOfDate);
     DECLARE @AsOfCalQuarterIndex int = YEAR(@AsOfDate) * 4  + DATEPART(QUARTER, @AsOfDate);
 
+    -- Weekday math: T-SQL % keeps the sign of the dividend, so a raw
+    -- DATEDIFF(...) % 7 is negative for dates before the anchor (1900-01-07, a
+    -- Sunday). Every weekday below is normalized with ((x % 7) + 7) % 7 so dates
+    -- before 1900 get the same 0..6 values as later ones.
+
     -- Calendar week (Sunday-based): anchor is Sunday of calendar week 1 in year 2000
     DECLARE @CalWeekRef        date = '2000-01-02';
-    DECLARE @AsOfDOW           int  = DATEDIFF(DAY, '19000107', @AsOfDate) % 7; -- 0=Sun..6=Sat
+    DECLARE @AsOfDOW           int  = ((DATEDIFF(DAY, '19000107', @AsOfDate) % 7) + 7) % 7; -- 0=Sun..6=Sat
     DECLARE @AsOfCalWeekStart  date = DATEADD(DAY, -@AsOfDOW, @AsOfDate);
     DECLARE @AsOfCalWeekIndex  int  = DATEDIFF(DAY, @CalWeekRef, @AsOfCalWeekStart) / 7;
 
     -- ISO: anchor is Monday of ISO week 1 in year 2000 (any Monday works)
     DECLARE @ISOWeekRef       date = '2000-01-03';
-    DECLARE @AsOfISOWeekStart date = CAST(DATEADD(DAY, -(DATEDIFF(DAY, 0, @AsOfDate) % 7), @AsOfDate) AS date);
+    DECLARE @AsOfISOWeekStart date = DATEADD(DAY, -((@AsOfDOW + 6) % 7), @AsOfDate); -- Monday on/before
     DECLARE @AsOfISOWeekIndex int  = DATEDIFF(DAY, @ISOWeekRef, @AsOfISOWeekStart) / 7;
 
     -- Monthly fiscal
@@ -226,16 +243,23 @@ PARAMETERS:
     ---------------------------------------------------------------------------
     -- Create result table
     ---------------------------------------------------------------------------
-    -- Drop temp tables left over from a previous cancelled run on this session so
-    -- a reused (pooled) connection does not collide on CREATE.
-    IF OBJECT_ID('tempdb..#FWBounds')  IS NOT NULL DROP TABLE #FWBounds;
-    IF OBJECT_ID('tempdb..#DateTable') IS NOT NULL DROP TABLE #DateTable;
+    -- Temp tables use procedure-specific names. A caller's session-level temp
+    -- table with the same name would otherwise be bound to this procedure's
+    -- statements at compile time (e.g. a caller-owned #DateTable made every
+    -- INSERT fail with "Invalid column name"). Temp tables created inside a
+    -- procedure are dropped automatically when it ends, including on error, so
+    -- no pre-run cleanup is needed (or safe: a pre-run DROP would target the
+    -- caller's table of the same name).
+
+    -- 1 = this procedure opened the output transaction, 0 = it nested inside the
+    -- caller's via a savepoint, NULL = no output transaction in progress.
+    DECLARE @OwnTran bit = NULL;
 
     -- All table-building work runs inside TRY: on any failure the CATCH block
-    -- drops the temp tables and re-raises the original error to the caller.
+    -- rolls back a partial table replacement and re-raises the original error.
     BEGIN TRY
 
-    CREATE TABLE #DateTable (
+    CREATE TABLE #usp_DateTable_Dates (
         -- Phase 1: Base Calendar
         [Date]                  date        NOT NULL PRIMARY KEY,
         [Year]                  int         NOT NULL,
@@ -400,14 +424,18 @@ PARAMETERS:
             MONTH(d)             AS mo,
             DAY(d)               AS dy,
             DATEPART(QUARTER, d) AS qtr,
-            -- DayOfWeek: 0=Sun..6=Sat (DATEFIRST-independent)
-            DATEDIFF(DAY, '19000107', d) % 7 AS dow,
+            -- DayOfWeek: 0=Sun..6=Sat (DATEFIRST-independent, normalized for pre-1900)
+            w.dow,
             -- Calendar week boundaries (Sunday-based), materialised once
-            CAST(DATEADD(DAY, -(DATEDIFF(DAY, '19000107', d) % 7), d) AS date) AS cal_wk_start,
-            CAST(DATEADD(DAY, 6 - (DATEDIFF(DAY, '19000107', d) % 7), d) AS date) AS cal_wk_end
+            CAST(DATEADD(DAY, -w.dow, d) AS date)    AS cal_wk_start,
+            CAST(DATEADD(DAY, 6 - w.dow, d) AS date) AS cal_wk_end,
+            -- ISO week boundaries (Monday-based): Monday = dow 1
+            CAST(DATEADD(DAY, -((w.dow + 6) % 7), d) AS date)    AS iso_wk_start,
+            CAST(DATEADD(DAY, 6 - ((w.dow + 6) % 7), d) AS date) AS iso_wk_end
         FROM Spine
+        CROSS APPLY (VALUES (((DATEDIFF(DAY, '19000107', d) % 7) + 7) % 7)) w(dow)
     )
-    INSERT INTO #DateTable (
+    INSERT INTO #usp_DateTable_Dates (
         [Date],[Year],[Month],[Day],[Quarter],
         [DateKey],[DateSerialNumber],
         [MonthName],[MonthShort],[DayName],[DayShort],
@@ -483,7 +511,7 @@ PARAMETERS:
         p.cal_wk_start,
         p.cal_wk_end,
         (DATEPART(DAYOFYEAR, p.d)
-            + (DATEDIFF(DAY, '19000107', DATEFROMPARTS(p.yr, 1, 1)) % 7)
+            + (((DATEDIFF(DAY, '19000107', DATEFROMPARTS(p.yr, 1, 1)) % 7) + 7) % 7)
             - 1) / 7 + 1,
         DATEDIFF(DAY, @CalWeekRef, p.cal_wk_start) / 7,
         LEFT(DATENAME(MONTH, p.cal_wk_start), 3)
@@ -604,9 +632,9 @@ PARAMETERS:
     -- ISO helper: compute ISOWeekStart and ISOYear once
     CROSS APPLY (
         SELECT
-            -- Monday of ISO week (1900-01-01 = Monday, so DATEDIFF(DAY,0,d)%7 = 0=Mon..6=Sun)
-            CAST(DATEADD(DAY, -(DATEDIFF(DAY, 0, p.d) % 7), p.d) AS date) AS ISOWeekStart,
-            CAST(DATEADD(DAY, 6 - (DATEDIFF(DAY, 0, p.d) % 7), p.d) AS date) AS ISOWeekEnd,
+            -- Monday..Sunday of the ISO week (from Parts, normalized for pre-1900)
+            p.iso_wk_start AS ISOWeekStart,
+            p.iso_wk_end   AS ISOWeekEnd,
             CASE
                 WHEN p.mo = 1  AND DATEPART(ISO_WEEK, p.d) >= 52 THEN p.yr - 1
                 WHEN p.mo = 12 AND DATEPART(ISO_WEEK, p.d) = 1   THEN p.yr + 1
@@ -650,21 +678,42 @@ PARAMETERS:
     IF @IncludeWeeklyFiscal = 1
     BEGIN
         -- Build fiscal year boundary table
-        CREATE TABLE #FWBounds (
+        CREATE TABLE #usp_DateTable_FWBounds (
             FWYear  int  NOT NULL PRIMARY KEY,
             FWStart date NOT NULL,
             FWEnd   date NULL
         );
 
-        DECLARE @FWMinYear int = (SELECT MIN([Year]) FROM #DateTable) - 1;
-        DECLARE @FWMaxYear int = (SELECT MAX([Year]) FROM #DateTable) + 2;
+        -- Fiscal-year range to compute. It must cover:
+        --   * every table date (a date can sit in the FW year before or after
+        --     its calendar year, depending on @FYStartMonth / @TSY),
+        --   * the FW year BEFORE the first one in the table: Q1 rows read its
+        --     length (52 vs 53 weeks) for FWDatePreviousMonth/Quarter. With a
+        --     Nov/Dec fiscal start and @TSY = 0, January rows belong to FW year
+        --     (MinYear - 1), so MinYear - 2 is needed,
+        --   * the as-of date's FW year, which the as-of offsets are measured from
+        --     even when @AsOfDate lies outside the table range,
+        --   * one extra trailing year, used only to derive the last FWEnd.
+        -- Clamped to 3..9998 so DATEFROMPARTS and the +/- week offsets stay
+        -- within the date type's 0001-9999 range.
+        DECLARE @FWMinYear int = (SELECT MIN([Year]) FROM #usp_DateTable_Dates);
+        DECLARE @FWMaxYear int = (SELECT MAX([Year]) FROM #usp_DateTable_Dates);
+        IF YEAR(@AsOfDate) < @FWMinYear SET @FWMinYear = YEAR(@AsOfDate);
+        IF YEAR(@AsOfDate) > @FWMaxYear SET @FWMaxYear = YEAR(@AsOfDate);
+        SET @FWMinYear = CASE WHEN @FWMinYear - 2 < 3    THEN 3    ELSE @FWMinYear - 2 END;
+        SET @FWMaxYear = CASE WHEN @FWMaxYear + 2 > 9998 THEN 9998 ELSE @FWMaxYear + 2 END;
 
-        ;WITH YearNums AS (
-            SELECT @FWMinYear AS y
-            UNION ALL
-            SELECT y + 1 FROM YearNums WHERE y <= @FWMaxYear + 1
+        -- Year list from a tally (up to 10,000 years) rather than a recursive
+        -- CTE, whose MAXRECURSION cap failed ranges longer than ~196 years.
+        ;WITH
+        T1(N) AS (SELECT 1 FROM (VALUES(1),(1),(1),(1),(1),(1),(1),(1),(1),(1)) v(n)),
+        T4(N) AS (SELECT 1 FROM T1 a CROSS JOIN T1 b CROSS JOIN T1 c CROSS JOIN T1 d),
+        YearNums AS (
+            SELECT TOP (@FWMaxYear - @FWMinYear + 1)
+                @FWMinYear - 1 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS y
+            FROM T4
         )
-        INSERT INTO #FWBounds (FWYear, FWStart)
+        INSERT INTO #usp_DateTable_FWBounds (FWYear, FWStart)
         SELECT y, calc.FWStart
         FROM YearNums
         CROSS APPLY (
@@ -673,7 +722,7 @@ PARAMETERS:
                 DATEFROMPARTS(y - (CASE WHEN @FYStartMonth > 1 THEN @TSY ELSE 0 END), @FYStartMonth, 1)
             )) fdm(FirstDay)
             CROSS APPLY (VALUES (
-                (DATEDIFF(DAY, '19000107', fdm.FirstDay) % 7 - @FDOW + 7) % 7 + 1
+                ((((DATEDIFF(DAY, '19000107', fdm.FirstDay) % 7) + 7) % 7) - @FDOW + 7) % 7 + 1
             )) wdn(WeekdayNum)
             CROSS APPLY (VALUES (
                 CASE
@@ -682,26 +731,25 @@ PARAMETERS:
                     ELSE 1 - wdn.WeekdayNum
                 END
             )) bnd(Offset)
-        ) calc
-        OPTION (MAXRECURSION 200);
+        ) calc;
 
         -- FWEnd = day before next year's start
         UPDATE b
         SET FWEnd = DATEADD(DAY, -1, nxt.FWStart)
-        FROM #FWBounds b
-        JOIN #FWBounds nxt ON nxt.FWYear = b.FWYear + 1;
+        FROM #usp_DateTable_FWBounds b
+        JOIN #usp_DateTable_FWBounds nxt ON nxt.FWYear = b.FWYear + 1;
 
-        -- Remove the extra boundary row (last year+2 has no next)
-        DELETE FROM #FWBounds WHERE FWEnd IS NULL;
+        -- Remove the extra trailing boundary row (it has no next year)
+        DELETE FROM #usp_DateTable_FWBounds WHERE FWEnd IS NULL;
 
         -- Weekly fiscal as-of reference values
         DECLARE @FirstWeekRef date = DATEADD(DAY, @FDOW, '19001230');
 
         DECLARE @AsOfFWYearNumber int = (
-            SELECT FWYear FROM #FWBounds WHERE @AsOfDate >= FWStart AND @AsOfDate <= FWEnd);
+            SELECT FWYear FROM #usp_DateTable_FWBounds WHERE @AsOfDate >= FWStart AND @AsOfDate <= FWEnd);
         IF @AsOfFWYearNumber IS NULL SET @AsOfFWYearNumber = YEAR(@AsOfDate);
 
-        DECLARE @AsOfFWStart date = (SELECT FWStart FROM #FWBounds WHERE FWYear = @AsOfFWYearNumber);
+        DECLARE @AsOfFWStart date = (SELECT FWStart FROM #usp_DateTable_FWBounds WHERE FWYear = @AsOfFWYearNumber);
         DECLARE @AsOfFWDayOfYear int = DATEDIFF(DAY, @AsOfFWStart, @AsOfDate) + 1;
         DECLARE @AsOfFWWeek int = (@AsOfFWDayOfYear - 1) / 7 + 1;
         DECLARE @AsOfFWQtr  int = CASE WHEN @AsOfFWWeek > 52 THEN 4 ELSE (@AsOfFWWeek + 12) / 13 END;
@@ -710,7 +758,9 @@ PARAMETERS:
         DECLARE @AsOfFWMo   int = (@AsOfFWQtr - 1) * 3 + @AsOfFWMiQ;
         DECLARE @AsOfFWMoIdx  int = @AsOfFWYearNumber * 12 - 1 + @AsOfFWMo;
         DECLARE @AsOfFWQtrIdx int = @AsOfFWYearNumber * 4  - 1 + @AsOfFWQtr;
-        DECLARE @AsOfFWWkIdx  int = DATEDIFF(DAY, @FirstWeekRef, @AsOfDate) / 7 + 1;
+        -- Week index uses floor division (T-SQL int division truncates toward
+        -- zero, which would mis-number weeks before @FirstWeekRef).
+        DECLARE @AsOfFWWkIdx  int = CAST(FLOOR(DATEDIFF(DAY, @FirstWeekRef, @AsOfDate) / 7.0) AS int) + 1;
 
         -----------------------------------------------------------------------
         -- Pass 1: Assign FW year + basic columns from bounds join
@@ -723,17 +773,18 @@ PARAMETERS:
             FWYearLabel      = N'FY ' + CAST(b.FWYear AS varchar(4)),
             FWDayOfYear      = DATEDIFF(DAY, b.FWStart, dt.[Date]) + 1,
             FWWeekNumber     = (DATEDIFF(DAY, b.FWStart, dt.[Date])) / 7 + 1,
-            FWWeekDayNumber  = (DATEDIFF(DAY, '19000107', dt.[Date]) % 7 - @FDOW + 7) % 7 + 1,
+            -- [DayOfWeek] is the normalized 0=Sun..6=Sat value from phase 1.
+            FWWeekDayNumber  = (dt.[DayOfWeek] - @FDOW + 7) % 7 + 1,
             FWWeekDayNameShort = LEFT(DATENAME(WEEKDAY, dt.[Date]), 3),
-            FWIsWorkingDay   = CASE WHEN DATEDIFF(DAY, 0, dt.[Date]) % 7 BETWEEN 0 AND 4 THEN 1 ELSE 0 END,
-            FWWeekIndex      = DATEDIFF(DAY, @FirstWeekRef, dt.[Date]) / 7 + 1
-        FROM #DateTable dt
-        JOIN #FWBounds b ON dt.[Date] >= b.FWStart AND dt.[Date] <= b.FWEnd;
+            FWIsWorkingDay   = CASE WHEN dt.[DayOfWeek] BETWEEN 1 AND 5 THEN 1 ELSE 0 END,
+            FWWeekIndex      = CAST(FLOOR(DATEDIFF(DAY, @FirstWeekRef, dt.[Date]) / 7.0) AS int) + 1
+        FROM #usp_DateTable_Dates dt
+        JOIN #usp_DateTable_FWBounds b ON dt.[Date] >= b.FWStart AND dt.[Date] <= b.FWEnd;
 
         -----------------------------------------------------------------------
         -- Pass 2: Derived from FWWeekNumber
         -----------------------------------------------------------------------
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             FWPeriodNumber  = CASE WHEN FWWeekNumber > 52 THEN 13 ELSE (FWWeekNumber + 3) / 4 END,
             FWQuarterNumber = CASE WHEN FWWeekNumber > 52 THEN 4  ELSE (FWWeekNumber + 12) / 13 END,
@@ -749,7 +800,7 @@ PARAMETERS:
         -----------------------------------------------------------------------
         -- Pass 3: FWMonthNumber + contiguous indexes (depends on FWWeekInQuarterNumber)
         -----------------------------------------------------------------------
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             FWMonthNumber = (FWQuarterNumber - 1) * 3
                 + CASE
@@ -786,7 +837,7 @@ PARAMETERS:
         -----------------------------------------------------------------------
         -- week-in-month = week-in-quarter minus the weeks consumed by earlier
         -- months of the quarter (0, W1, or W1+W2).
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             FWDayOfMonth = ((FWWeekInQuarterNumber
                 - CASE
@@ -797,7 +848,7 @@ PARAMETERS:
             FWDayOfQuarter = (FWWeekInQuarterNumber - 1) * 7 + FWWeekDayNumber
         WHERE FWYearNumber IS NOT NULL;
 
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             FWStartOfMonth   = DATEADD(DAY, -(FWDayOfMonth - 1), [Date]),
             FWStartOfQuarter = DATEADD(DAY, -(FWDayOfQuarter - 1), [Date])
@@ -809,7 +860,7 @@ PARAMETERS:
         -- FWMonthLabel / FWYearMonthLabel are set in Pass 6b, where the fiscal
         -- month length (FWMonthDays) is available to locate the month's true
         -- midpoint.
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             FWWeekDateRange = LEFT(DATENAME(MONTH, FWStartOfWeek), 3)
                 + N' ' + RIGHT('0' + CAST(DAY(FWStartOfWeek) AS varchar(2)), 2)
@@ -827,7 +878,7 @@ PARAMETERS:
         -----------------------------------------------------------------------
         DECLARE @W3 int = 13 - @W1 - @W2;
 
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             -- FWMonthDays: from 4-4-5 pattern + extra week for Q4 of 53-week year
             FWMonthDays = (
@@ -868,7 +919,7 @@ PARAMETERS:
                         ELSE @W1
                     END
                     + CASE WHEN FWMonthNumber % 3 = 1 AND FWQuarterNumber = 1
-                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
+                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #usp_DateTable_FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
                         THEN 1 ELSE 0 END
                 ) * 7
                 THEN DATEADD(DAY, -FWDayOfMonth, [Date])
@@ -880,7 +931,7 @@ PARAMETERS:
                         ELSE @W1
                     END
                     + CASE WHEN FWMonthNumber % 3 = 1 AND FWQuarterNumber = 1
-                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
+                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #usp_DateTable_FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
                         THEN 1 ELSE 0 END
                 ) * 7, [Date])
             END,
@@ -895,13 +946,13 @@ PARAMETERS:
                 -- Clamp: day exceeds previous quarter length
                 WHEN FWDayOfQuarter > (13
                     + CASE WHEN FWQuarterNumber = 1
-                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
+                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #usp_DateTable_FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
                         THEN 1 ELSE 0 END) * 7
                 THEN DATEADD(DAY, -FWDayOfQuarter, [Date])
                 -- Normal: shift back by previous quarter length
                 ELSE DATEADD(DAY, -(13
                     + CASE WHEN FWQuarterNumber = 1
-                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
+                        AND (SELECT DATEDIFF(DAY, b2.FWStart, b2.FWEnd) FROM #usp_DateTable_FWBounds b2 WHERE b2.FWYear = FWYearNumber - 1) >= 370
                         THEN 1 ELSE 0 END) * 7, [Date])
             END
         WHERE FWYearNumber IS NOT NULL;
@@ -915,7 +966,7 @@ PARAMETERS:
         -- (length / 2), not a fixed +14 days, which lands in the first third of
         -- 5-/6-week months and can mislabel them.
         -----------------------------------------------------------------------
-        UPDATE #DateTable
+        UPDATE #usp_DateTable_Dates
         SET
             FWEndOfMonth     = DATEADD(DAY, FWMonthDays - 1, FWStartOfMonth),
             FWEndOfQuarter   = DATEADD(DAY, FWQuarterDays - 1, FWStartOfQuarter),
@@ -925,7 +976,7 @@ PARAMETERS:
                 + N' ' + CAST(YEAR(DATEADD(DAY, FWMonthDays / 2, FWStartOfMonth)) AS varchar(4))
         WHERE FWYearNumber IS NOT NULL;
 
-        DROP TABLE #FWBounds;
+        DROP TABLE #usp_DateTable_FWBounds;
     END;
 
     ---------------------------------------------------------------------------
@@ -1082,24 +1133,32 @@ PARAMETERS:
     -- Weekly fiscal system label
     (N'WeeklyFiscalSystem',   N'Weekly Fiscal System',   4);
 
-    -- Build dynamic column list
+    -- Build dynamic column list one column at a time in Ordinal order.
+    -- Variable concatenation in a single SELECT (SELECT @v = @v + ... ORDER BY)
+    -- has no guaranteed order, and STRING_AGG / FOR XML ... .value() would
+    -- raise the minimum version or require QUOTED_IDENTIFIER ON at deploy time.
     DECLARE @colList nvarchar(max) = N'';
+    DECLARE @colOrd int = 0, @colPiece nvarchar(200);
+    WHILE 1 = 1
+    BEGIN
+        SELECT TOP (1)
+            @colOrd = Ordinal,
+            @colPiece = CASE
+                WHEN @UseSpacedNames = 1 AND PascalName <> SpacedName
+                    THEN QUOTENAME(PascalName) + N' AS ' + QUOTENAME(SpacedName)
+                ELSE QUOTENAME(PascalName)
+            END
+        FROM @Cols
+        WHERE Ordinal > @colOrd
+          AND ((Phase = 1)
+            OR (Phase = 2 AND @IncludeISO = 1)
+            OR (Phase = 3 AND @IncludeFiscal = 1)
+            OR (Phase = 4 AND @IncludeWeeklyFiscal = 1))
+        ORDER BY Ordinal;
 
-    SELECT @colList = @colList +
-        CASE
-            WHEN @UseSpacedNames = 1 AND PascalName <> SpacedName
-                THEN QUOTENAME(PascalName) + N' AS ' + QUOTENAME(SpacedName)
-            ELSE QUOTENAME(PascalName)
-        END + N', '
-    FROM @Cols
-    WHERE (Phase = 1)
-        OR (Phase = 2 AND @IncludeISO = 1)
-        OR (Phase = 3 AND @IncludeFiscal = 1)
-        OR (Phase = 4 AND @IncludeWeeklyFiscal = 1)
-    ORDER BY Ordinal;
-
-    -- Trim trailing comma
-    SET @colList = LEFT(@colList, LEN(@colList) - 1);
+        IF @@ROWCOUNT = 0 BREAK;
+        SET @colList += CASE WHEN @colList = N'' THEN N'' ELSE N', ' END + @colPiece;
+    END;
 
     -- Build final SQL: SELECT INTO persistent table, or just return result set
     DECLARE @sql nvarchar(max);
@@ -1110,9 +1169,18 @@ PARAMETERS:
         -- validated up front, so both parts are guaranteed non-empty here.
         DECLARE @SchemaName sysname = ISNULL(PARSENAME(@OutputTable, 2), N'dbo');
         DECLARE @ObjName   sysname = PARSENAME(@OutputTable, 1);
+        DECLARE @FullName nvarchar(300) = QUOTENAME(@SchemaName) + N'.' + QUOTENAME(@ObjName);
 
-        -- Check if table already exists
-        DECLARE @FullName nvarchar(256) = QUOTENAME(@SchemaName) + N'.' + QUOTENAME(@ObjName);
+        -- Constraint names are limited to 128 characters ('PK_' + name + '_Date'
+        -- would overflow for long table names and QUOTENAME would return NULL,
+        -- silently skipping the key), so truncate the table-name part.
+        DECLARE @pkName sysname = N'PK_' + LEFT(@ObjName, 120) + N'_Date';
+
+        -- Replace the table atomically: if the build fails, the existing table
+        -- is left untouched. Nest inside a caller's transaction via a savepoint.
+        SET @OwnTran = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+        IF @OwnTran = 1 BEGIN TRANSACTION;
+        ELSE SAVE TRANSACTION usp_DateTable_Output;
 
         IF OBJECT_ID(@FullName) IS NOT NULL
         BEGIN
@@ -1120,33 +1188,39 @@ PARAMETERS:
             EXEC sp_executesql @sql;
         END;
 
-        SET @sql = N'SELECT ' + @colList + N' INTO ' + @FullName + N' FROM #DateTable ORDER BY [Date]';
+        SET @sql = N'SELECT ' + @colList + N' INTO ' + @FullName + N' FROM #usp_DateTable_Dates ORDER BY [Date]';
         EXEC sp_executesql @sql;
 
         DECLARE @rowCount nvarchar(10) = CAST(@@ROWCOUNT AS nvarchar(10));
 
         -- Add primary key on the Date column
         DECLARE @pkSQL nvarchar(max) = N'ALTER TABLE ' + @FullName
-            + N' ADD CONSTRAINT ' + QUOTENAME('PK_' + @ObjName + '_Date')
+            + N' ADD CONSTRAINT ' + QUOTENAME(@pkName)
             + N' PRIMARY KEY CLUSTERED ([Date])';
         EXEC sp_executesql @pkSQL;
+
+        IF @OwnTran = 1 COMMIT TRANSACTION;
+        SET @OwnTran = NULL; -- output committed; nothing for CATCH to roll back
 
         PRINT N'Created table ' + @FullName + N' with ' + @rowCount + N' rows.';
     END
     ELSE
     BEGIN
-        SET @sql = N'SELECT ' + @colList + N' FROM #DateTable ORDER BY [Date]';
+        SET @sql = N'SELECT ' + @colList + N' FROM #usp_DateTable_Dates ORDER BY [Date]';
         EXEC sp_executesql @sql;
     END;
 
-    DROP TABLE #DateTable;
-
     END TRY
     BEGIN CATCH
-        -- Leave the session clean (pooled connections are reused), then re-raise
-        -- the original error with its message, severity, and state intact.
-        IF OBJECT_ID('tempdb..#FWBounds')  IS NOT NULL DROP TABLE #FWBounds;
-        IF OBJECT_ID('tempdb..#DateTable') IS NOT NULL DROP TABLE #DateTable;
+        -- Undo a half-finished table replacement (only this procedure's own
+        -- work: the whole transaction if we opened it, else back to our savepoint
+        -- when the caller's transaction is still committable), then re-raise the
+        -- original error with its message, severity, and state intact. Temp
+        -- tables created here are dropped automatically when the procedure ends.
+        IF @OwnTran = 1 AND @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        ELSE IF @OwnTran = 0 AND XACT_STATE() = 1
+            ROLLBACK TRANSACTION usp_DateTable_Output;
         THROW;
     END CATCH;
 END;

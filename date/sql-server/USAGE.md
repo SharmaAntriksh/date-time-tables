@@ -28,7 +28,7 @@ EXEC dbo.usp_DateTable @Help = 1;  -- prints usage info
 | @QuarterWeekType | nvarchar(3) | '445' | '445', '454', or '544' |
 | @TypeStartFiscalYear | int | 0 | 0=start-year, 1=end-year labeling |
 | @ColumnNamingStyle | nvarchar(20) | 'Spaced' | 'Spaced' or 'PascalCase' (accepts partial like 'Pascal') |
-| @OutputTable | nvarchar(256) | NULL | NULL returns result set. Set to a table name to persist (e.g. `'dbo.DimDate'`). Drops and recreates if table already exists |
+| @OutputTable | nvarchar(256) | NULL | NULL returns result set. Set to a table name to persist (e.g. `'dbo.DimDate'`). Drops and recreates if table already exists, in one transaction (the old table survives a failed build). Accepts `'Table'` or `'Schema.Table'`; database-qualified names are rejected |
 | @Help | bit | 0 | 1 to print usage info |
 
 ## Usage Examples

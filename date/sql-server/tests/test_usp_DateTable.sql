@@ -32,8 +32,18 @@ SET NOCOUNT ON;
 IF OBJECT_ID('tempdb..#Fail') IS NOT NULL DROP TABLE #Fail;
 CREATE TABLE #Fail (TestName nvarchar(200), Detail nvarchar(400));
 
--- Start clean even if a previous run aborted before its own cleanup.
-IF OBJECT_ID('dbo.DimDate_Test') IS NOT NULL DROP TABLE dbo.DimDate_Test;
+-- Start clean even if a previous run aborted before its own cleanup. This
+-- runs as its own batch (GO): the rest of the file is one batch compiled up
+-- front, so a stale dbo.DimDate_Test with a different column set (e.g. spaced
+-- names) would otherwise fail compilation before anything runs.
+IF OBJECT_ID('dbo.DimDate_Test')   IS NOT NULL DROP TABLE dbo.DimDate_Test;
+IF OBJECT_ID('dbo.DimDate_Test2')  IS NOT NULL DROP TABLE dbo.DimDate_Test2;
+IF OBJECT_ID('dbo.DimDate_Victim') IS NOT NULL DROP TABLE dbo.DimDate_Victim;
+IF OBJECT_ID('dbo.DimDate_Tx')     IS NOT NULL DROP TABLE dbo.DimDate_Tx;
+IF OBJECT_ID('dbo.PK_DimDate_Tx_Date') IS NOT NULL DROP TABLE dbo.PK_DimDate_Tx_Date;
+IF OBJECT_ID('tempdb..#DateTable') IS NOT NULL DROP TABLE #DateTable;
+GO
+SET NOCOUNT ON;
 
 /*  Each assertion below INSERTs a row into #Fail ONLY when it fails, so a
     clean run leaves #Fail empty. Single-row golden checks filter to the probe
@@ -299,10 +309,255 @@ END TRY BEGIN CATCH
         INSERT INTO #Fail VALUES ('V5: empty-part @OutputTable rejected', 'wrong error: ' + ERROR_MESSAGE());
 END CATCH;
 
+-- V6: a database-qualified name must be rejected. It used to be accepted with
+-- the database part ignored, so 'OtherDb.dbo.DimDate_Victim' dropped and
+-- replaced dbo.DimDate_Victim in the CURRENT database.
+IF OBJECT_ID('dbo.DimDate_Victim') IS NOT NULL DROP TABLE dbo.DimDate_Victim;
+CREATE TABLE dbo.DimDate_Victim (Sentinel int); INSERT dbo.DimDate_Victim VALUES (42);
+BEGIN TRY
+    EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
+        @OutputTable='SomeOtherDb.dbo.DimDate_Victim';
+    INSERT INTO #Fail VALUES ('V6: database-qualified @OutputTable rejected', 'no error raised');
+END TRY BEGIN CATCH
+    IF ERROR_MESSAGE() NOT LIKE '%Invalid @OutputTable%'
+        INSERT INTO #Fail VALUES ('V6: database-qualified @OutputTable rejected', 'wrong error: ' + ERROR_MESSAGE());
+END CATCH;
+IF COL_LENGTH('dbo.DimDate_Victim', 'Sentinel') IS NULL
+    INSERT INTO #Fail VALUES ('V6: local same-named table untouched', 'dbo.DimDate_Victim was replaced');
+
+---------------------------------------------------------------------
+-- CONFIG C: dates before 1900-01-07. T-SQL % is negative for negative
+--           dividends; weekday math must be normalized. The range also
+--           crosses the FW week-index anchor (1900-12-30).
+---------------------------------------------------------------------
+EXEC dbo.usp_DateTable
+    @StartDate           = '1899-12-20',
+    @EndDate             = '1901-01-10',
+    @AsOfDate            = '1900-06-01',
+    @IncludeWeeklyFiscal = 1,
+    @ColumnNamingStyle   = 'PascalCase',
+    @OutputTable         = 'dbo.DimDate_Test';
+
+-- C.I1  DayOfWeek agrees with the weekday name, and weekend/business flags
+--       follow from it, on every row.
+INSERT INTO #Fail
+SELECT 'C.I1: DayOfWeek/IsWeekend/FWIsWorkingDay consistent with DayName',
+       CONCAT(COUNT(*), ' bad, first=', CONVERT(char(10),MIN([Date]),23))
+FROM dbo.DimDate_Test
+WHERE DayOfWeek <> (CHARINDEX(LEFT(DayName, 3), 'SunMonTueWedThuFriSat') - 1) / 3
+   OR IsWeekend <> CASE WHEN LEFT(DayName, 3) IN ('Sat','Sun') THEN 1 ELSE 0 END
+   OR IsBusinessDay = IsWeekend
+   OR FWIsWorkingDay <> IsBusinessDay
+HAVING COUNT(*) > 0;
+
+-- C.I2  Week starts are on/before the date and on the right weekday.
+INSERT INTO #Fail
+SELECT 'C.I2: Calendar/ISO/FW week starts precede the date',
+       CONCAT(COUNT(*), ' bad, first=', CONVERT(char(10),MIN([Date]),23))
+FROM dbo.DimDate_Test
+WHERE DATEDIFF(DAY, CalendarWeekStartDate, [Date]) <> DayOfWeek
+   OR DATEDIFF(DAY, ISOWeekStartDate, [Date]) <> (DayOfWeek + 6) % 7
+   OR DATEDIFF(DAY, FWStartOfWeek, [Date]) <> FWWeekDayNumber - 1
+HAVING COUNT(*) > 0;
+
+-- C.I3  FWWeekIndex steps by exactly 1 at each week start and is constant
+--       within a week (truncating division broke this before 1900-12-30).
+INSERT INTO #Fail
+SELECT 'C.I3: FWWeekIndex contiguous',
+       CONCAT(COUNT(*), ' break(s), first=', CONVERT(char(10),MIN(b.[Date]),23))
+FROM dbo.DimDate_Test a
+JOIN dbo.DimDate_Test b ON b.[Date] = DATEADD(DAY, 1, a.[Date])
+WHERE b.FWWeekIndex - a.FWWeekIndex <> CASE WHEN b.FWWeekDayNumber = 1 THEN 1 ELSE 0 END
+HAVING COUNT(*) > 0;
+
+-- C.G1  Golden: Saturday 1899-12-30.
+INSERT INTO #Fail
+SELECT 'C.G1: 1899-12-30 is a Saturday weekend day',
+       CONCAT('DoW=', DayOfWeek, ' Wknd=', IsWeekend, ' CalWk=', CONVERT(char(10),CalendarWeekStartDate,23),
+              ' ISOWk=', CONVERT(char(10),ISOWeekStartDate,23))
+FROM dbo.DimDate_Test
+WHERE [Date] = '1899-12-30'
+  AND NOT (DayOfWeek = 6 AND IsWeekend = 1
+       AND CalendarWeekStartDate = '1899-12-24' AND ISOWeekStartDate = '1899-12-25');
+
+---------------------------------------------------------------------
+-- CONFIG D: FY starts in December, start-year labels. January rows sit in
+--           Q1 of FW year (MinYear - 1), whose previous year (FW 2001, a
+--           53-week year) must be in the boundary table.
+---------------------------------------------------------------------
+EXEC dbo.usp_DateTable
+    @StartDate           = '2003-01-01',
+    @EndDate             = '2003-12-31',
+    @AsOfDate            = '2003-01-01',
+    @FiscalStartMonth    = 12,
+    @IncludeWeeklyFiscal = 1,
+    @WeeklyType          = 'Last',
+    @TypeStartFiscalYear = 0,
+    @ColumnNamingStyle   = 'PascalCase',
+    @OutputTable         = 'dbo.DimDate_Test';
+
+INSERT INTO #Fail
+SELECT 'D.G1: FWDatePreviousQuarter across a prior 53-week year (2003-01-01)',
+       CONCAT('FWYear=', FWYearNumber, ' Q=', FWQuarterNumber,
+              ' PrevQ=', CONVERT(char(10),FWDatePreviousQuarter,23))
+FROM dbo.DimDate_Test
+WHERE [Date] = '2003-01-01'
+  AND NOT (FWYearNumber = 2002 AND FWQuarterNumber = 1 AND FWDatePreviousQuarter = '2002-09-25');
+
+---------------------------------------------------------------------
+-- CONFIG E: @AsOfDate years outside the table. FW month/quarter offsets
+--           were NULL because the as-of FW year was not in the boundary
+--           table. Compare against the as-of date's own FW indexes.
+---------------------------------------------------------------------
+EXEC dbo.usp_DateTable
+    @StartDate='2026-12-04', @EndDate='2026-12-04', @AsOfDate='2026-12-04',
+    @IncludeWeeklyFiscal=1, @ColumnNamingStyle='PascalCase', @OutputTable='dbo.DimDate_Test2';
+EXEC dbo.usp_DateTable
+    @StartDate='2015-01-01', @EndDate='2016-12-31', @AsOfDate='2026-12-04',
+    @IncludeWeeklyFiscal=1, @ColumnNamingStyle='PascalCase', @OutputTable='dbo.DimDate_Test';
+
+INSERT INTO #Fail
+SELECT 'E.I1: FW offsets measured from an out-of-range @AsOfDate',
+       CONCAT(COUNT(*), ' bad, first=', CONVERT(char(10),MIN(t.[Date]),23))
+FROM dbo.DimDate_Test t
+CROSS JOIN dbo.DimDate_Test2 a
+WHERE t.FWMonthOffset   IS NULL OR t.FWMonthOffset   <> t.FWMonthIndex   - a.FWMonthIndex
+   OR t.FWQuarterOffset IS NULL OR t.FWQuarterOffset <> t.FWQuarterIndex - a.FWQuarterIndex
+   OR t.FWWeekOffset    IS NULL OR t.FWWeekOffset    <> t.FWWeekIndex    - a.FWWeekIndex
+HAVING COUNT(*) > 0;
+
+---------------------------------------------------------------------
+-- CONFIG F: weekly fiscal over > 200 years (a recursive CTE capped at
+--           MAXRECURSION 200 used to fail here with error 530).
+---------------------------------------------------------------------
+BEGIN TRY
+    EXEC dbo.usp_DateTable
+        @StartDate='1800-01-01', @EndDate='2049-12-31', @AsOfDate='2025-01-01',
+        @IncludeWeeklyFiscal=1, @IncludeISO=0, @IncludeFiscal=0,
+        @ColumnNamingStyle='PascalCase', @OutputTable='dbo.DimDate_Test';
+    INSERT INTO #Fail
+    SELECT 'F.I1: 250-year weekly fiscal table complete',
+           CONCAT('rows=', COUNT(*), ' nullFW=', SUM(CASE WHEN FWYearNumber IS NULL THEN 1 ELSE 0 END))
+    FROM dbo.DimDate_Test
+    HAVING COUNT(*) <> DATEDIFF(DAY, '1800-01-01', '2049-12-31') + 1
+        OR SUM(CASE WHEN FWYearNumber IS NULL THEN 1 ELSE 0 END) > 0;
+END TRY BEGIN CATCH
+    INSERT INTO #Fail VALUES ('F.I1: 250-year weekly fiscal table complete', 'error: ' + ERROR_MESSAGE());
+END CATCH;
+
+---------------------------------------------------------------------
+-- G: robustness of the output step.
+---------------------------------------------------------------------
+-- G1: a caller-owned #DateTable must not break the procedure (its statements
+--     used to bind to the caller's table and fail with "Invalid column name").
+CREATE TABLE #DateTable (CallerCol int); INSERT #DateTable VALUES (7);
+BEGIN TRY
+    EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-31', @AsOfDate='2025-01-15',
+        @ColumnNamingStyle='PascalCase', @OutputTable='dbo.DimDate_Test2';
+    IF (SELECT COUNT(*) FROM dbo.DimDate_Test2) <> 31
+        INSERT INTO #Fail VALUES ('G1: runs with a caller-owned #DateTable', 'wrong row count');
+END TRY BEGIN CATCH
+    INSERT INTO #Fail VALUES ('G1: runs with a caller-owned #DateTable', 'error: ' + ERROR_MESSAGE());
+END CATCH;
+-- Read the caller table through dynamic SQL: if the procedure dropped it, a
+-- static reference would fail to compile and abort the whole test batch.
+IF OBJECT_ID('tempdb..#DateTable') IS NULL
+    INSERT INTO #Fail VALUES ('G1: caller #DateTable left intact', 'caller table dropped');
+ELSE
+BEGIN
+    DECLARE @callerVal int;
+    EXEC sp_executesql N'SELECT @v = MAX(CallerCol) FROM #DateTable', N'@v int OUTPUT', @callerVal OUTPUT;
+    IF ISNULL(@callerVal, -1) <> 7
+        INSERT INTO #Fail VALUES ('G1: caller #DateTable left intact', 'caller table changed');
+    DROP TABLE #DateTable;
+END;
+
+-- G2: long table names still get their primary key (the generated constraint
+--     name used to overflow 128 characters, so QUOTENAME returned NULL and the
+--     ALTER TABLE silently did nothing).
+DECLARE @longName nvarchar(200) = N'dbo.' + REPLICATE(N'L', 124);
+EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
+    @OutputTable=@longName;
+IF NOT EXISTS (SELECT 1 FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(@longName) AND type = 'PK')
+    INSERT INTO #Fail VALUES ('G2: long @OutputTable name gets a primary key', 'no PK created');
+IF OBJECT_ID(@longName) IS NOT NULL EXEC (N'DROP TABLE ' + @longName);
+
+-- G3: a failed rebuild must leave the existing table untouched. An object
+--     already named like the PK constraint makes the final ALTER fail AFTER the
+--     old table was dropped and the new one built; the transaction must undo
+--     both. Run standalone, then nested in a caller transaction (savepoint).
+IF OBJECT_ID('dbo.DimDate_Tx') IS NOT NULL DROP TABLE dbo.DimDate_Tx;
+IF OBJECT_ID('dbo.PK_DimDate_Tx_Date') IS NOT NULL DROP TABLE dbo.PK_DimDate_Tx_Date;
+CREATE TABLE dbo.DimDate_Tx (Sentinel int); INSERT dbo.DimDate_Tx VALUES (7);
+CREATE TABLE dbo.PK_DimDate_Tx_Date (Blocker int);
+
+BEGIN TRY
+    EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
+        @OutputTable='dbo.DimDate_Tx';
+    INSERT INTO #Fail VALUES ('G3a: failed rebuild raises', 'no error raised');
+END TRY BEGIN CATCH
+END CATCH;
+IF @@TRANCOUNT <> 0
+BEGIN
+    INSERT INTO #Fail VALUES ('G3a: failed rebuild leaves no open transaction', CONCAT('@@TRANCOUNT=', @@TRANCOUNT));
+    WHILE @@TRANCOUNT > 0 ROLLBACK;
+END;
+-- Read Sentinel through dynamic SQL: if the old table was replaced, a static
+-- reference to the missing column would fail to compile and abort the batch.
+DECLARE @sentinel int = NULL;
+IF COL_LENGTH('dbo.DimDate_Tx', 'Sentinel') IS NOT NULL
+    EXEC sp_executesql N'SELECT @v = MAX(Sentinel) FROM dbo.DimDate_Tx', N'@v int OUTPUT', @sentinel OUTPUT;
+IF ISNULL(@sentinel, -1) <> 7
+    INSERT INTO #Fail VALUES ('G3a: failed rebuild keeps the old table', 'old table lost');
+
+-- Reset the sentinel table so G3b starts from the same state even if G3a failed.
+IF OBJECT_ID('dbo.DimDate_Tx') IS NOT NULL DROP TABLE dbo.DimDate_Tx;
+CREATE TABLE dbo.DimDate_Tx (Sentinel int); INSERT dbo.DimDate_Tx VALUES (7);
+
+-- Inside a caller's transaction the procedure must not commit or roll back the
+-- caller's work (@@TRANCOUNT stays 1). If the error left the transaction
+-- committable, the procedure rolls back to its savepoint and the old table is
+-- still there inside the transaction; if the error doomed it (XACT_STATE = -1,
+-- as this DDL failure does), only the caller can roll back, and that rollback
+-- must restore the old table.
+-- Results are held in variables and written to #Fail only after the caller
+-- transaction is rolled back: #Fail rows inserted inside it would be undone.
+DECLARE @g3bRaised bit = 0, @g3bTranCount int, @g3bXactState int;
+BEGIN TRANSACTION;
+BEGIN TRY
+    EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
+        @OutputTable='dbo.DimDate_Tx';
+END TRY BEGIN CATCH
+    SET @g3bRaised = 1;
+END CATCH;
+SELECT @g3bTranCount = @@TRANCOUNT, @g3bXactState = XACT_STATE();
+DECLARE @sentinelInTran int = NULL;
+IF XACT_STATE() = 1 AND COL_LENGTH('dbo.DimDate_Tx', 'Sentinel') IS NOT NULL
+    EXEC sp_executesql N'SELECT @v = MAX(Sentinel) FROM dbo.DimDate_Tx', N'@v int OUTPUT', @sentinelInTran OUTPUT;
+WHILE @@TRANCOUNT > 0 ROLLBACK;
+SET @sentinel = NULL;
+IF COL_LENGTH('dbo.DimDate_Tx', 'Sentinel') IS NOT NULL
+    EXEC sp_executesql N'SELECT @v = MAX(Sentinel) FROM dbo.DimDate_Tx', N'@v int OUTPUT', @sentinel OUTPUT;
+
+IF @g3bRaised = 0
+    INSERT INTO #Fail VALUES ('G3b: failed rebuild in caller tran raises', 'no error raised');
+IF @g3bTranCount <> 1
+    INSERT INTO #Fail VALUES ('G3b: caller transaction left open for the caller',
+                              CONCAT('@@TRANCOUNT=', @g3bTranCount));
+IF @g3bXactState = 1 AND ISNULL(@sentinelInTran, -1) <> 7
+    INSERT INTO #Fail VALUES ('G3b: savepoint rollback keeps the old table', 'old table lost inside caller tran');
+IF ISNULL(@sentinel, -1) <> 7
+    INSERT INTO #Fail VALUES ('G3b: old table intact after caller rollback', 'old table lost');
+
+IF OBJECT_ID('dbo.DimDate_Tx') IS NOT NULL DROP TABLE dbo.DimDate_Tx;
+IF OBJECT_ID('dbo.PK_DimDate_Tx_Date') IS NOT NULL DROP TABLE dbo.PK_DimDate_Tx_Date;
+
 ---------------------------------------------------------------------
 -- Cleanup + report
 ---------------------------------------------------------------------
 IF OBJECT_ID('dbo.DimDate_Test') IS NOT NULL DROP TABLE dbo.DimDate_Test;
+IF OBJECT_ID('dbo.DimDate_Test2') IS NOT NULL DROP TABLE dbo.DimDate_Test2;
+IF OBJECT_ID('dbo.DimDate_Victim') IS NOT NULL DROP TABLE dbo.DimDate_Victim;
 
 DECLARE @failCount int = (SELECT COUNT(*) FROM #Fail);
 IF @failCount > 0
