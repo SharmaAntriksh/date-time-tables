@@ -1,0 +1,5 @@
+# Dependencies for the time tests (time/tests): Python generator tests and Python/Power Query vs SQL checks.
+pandas
+numpy
+pyodbc
+pytest

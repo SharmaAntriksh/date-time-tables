@@ -149,4 +149,13 @@ _print_columns()
 
 - This generator is minute-grain only (1,440 rows). For second-grain (86,400 rows), use the Power Query or SQL Server implementations.
 - Its schema is its own (18 columns, PascalCase only) and does not match the SQL Server / Power Query time table (35-36 columns: 12-hour clock, AM/PM, six-part period of day, spaced or PascalCase names). Don't swap one for the other without remapping columns.
+- The columns it shares in meaning with the SQL Server table (bin keys, `Bin15Label`, `Bin30Label`, `Bin6hLabel`, `Bin12hLabel`, `TimeText`, `TimeSeconds`, `TimeOfDay`) hold the same values as `usp_TimeTable` at minute grain. `TimeKey` (minute of day here, HHMM there) and `Bin60Label` (half-open here, inclusive there) differ.
 - The `TimeBucket4` column uses fixed 6-hour segments named Night/Morning/Afternoon/Evening. To customize, edit the `_bucket_names` array in the `generate_time_table()` function.
+
+## Tests
+
+`time/tests/test_generate_time_table.py` checks the schema, every value (against an independent computation), the CSV/Parquet writers and the script entry point, and compares the shared columns with `usp_TimeTable`. The SQL comparison needs a SQL Server with the procedure deployed (connection in `PARITY_CONN`) and skips without one; CI runs all of it:
+
+```bash
+pytest -q time/tests/test_generate_time_table.py
+```

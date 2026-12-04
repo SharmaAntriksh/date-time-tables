@@ -28,7 +28,7 @@ date-time-tables/
 │   ├── sql-server/          # T-SQL stored procedure
 │   │   └── tests/           # T-SQL regression tests
 │   ├── power-query/         # Power Query function
-│   └── tests/               # Power Query vs SQL Server (pytest)
+│   └── tests/               # Python generator, Python and Power Query vs SQL Server (pytest)
 └── tools/
     └── pq_runner/           # Runs Power Query (M) via Power BI Desktop's engine, for the Power Query tests
 ```

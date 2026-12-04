@@ -53,7 +53,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python dependencies
-        run: pip install -r date/tests/requirements.txt
+        run: pip install -r date/tests/requirements.txt -r time/tests/requirements.txt
 
       - name: Wait for SQL Server to be ready
         run: |
@@ -80,7 +80,8 @@ jobs:
       - name: T-SQL regression tests (time)
         run: $SQLCMD -d TestDB -i time/sql-server/tests/test_usp_TimeTable.sql
 
-      # The Power Query tests (date/tests/test_power_query.py and
+      # Includes the Python time generator tests and their comparison with
+      # usp_TimeTable. The Power Query tests (date/tests/test_power_query.py and
       # time/tests/test_time_parity.py) need Power BI Desktop on Windows, so
       # they skip here.
       - name: Python generator and SQL vs Python parity tests
