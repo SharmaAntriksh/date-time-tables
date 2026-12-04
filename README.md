@@ -4,7 +4,7 @@ Production-ready date and time dimension table generators for business intellige
 
 ## Features
 
-- **Multi-platform** - the date table has the same logic and PascalCase column names in SQL Server, Python, and Power Query (the SQL/Python weekly fiscal columns are checked for parity in CI). The time tables differ by platform: see [Time tables](#time-tables)
+- **Multi-platform** - the date table has the same logic and PascalCase column names in SQL Server, Python, and Power Query (the SQL/Python weekly fiscal columns are checked for parity in CI). The SQL Server and Power Query time tables return the same columns in the same order (CI runs the T-SQL time tests; the Power Query vs SQL check needs Power BI Desktop, so it runs locally on Windows only); the Python time table has its own schema: see [Time tables](#time-tables)
 - **Configurable** - toggle ISO-8601, fiscal, and weekly fiscal (4-4-5/4-5-4/5-4-4) column groups (which toggles exist varies by implementation; see [Parameters](#parameters))
 - **Fiscal calendar support** - any fiscal start month, with dedicated fiscal year/quarter/month columns
 - **Weekly fiscal calendars** - 4-4-5, 4-5-4, and 5-4-4 patterns used in retail and enterprise reporting
@@ -23,11 +23,17 @@ date-time-tables/
 │   │   ├── functions/       # Modular building blocks + orchestrator
 │   │   └── fn_DateTable.pq  # Standalone (all logic in one file)
 │   └── tests/               # Python generator, SQL vs Python parity, Power Query vs Python (pytest)
-└── time/
-    ├── python/              # Standalone Python generator
-    ├── sql-server/          # T-SQL stored procedure
-    └── power-query/         # Power Query function
+├── time/
+│   ├── python/              # Standalone Python generator
+│   ├── sql-server/          # T-SQL stored procedure
+│   │   └── tests/           # T-SQL regression tests
+│   ├── power-query/         # Power Query function
+│   └── tests/               # Power Query vs SQL Server (pytest)
+└── tools/
+    └── pq_runner/           # Runs Power Query (M) via Power BI Desktop's engine, for the Power Query tests
 ```
+
+The Power Query tests need Windows with Power BI Desktop installed (set `PBI_DESKTOP_BIN` if it is not in the default folder) and skip elsewhere, including CI.
 
 Running a Python generator as a script writes its output to an `output/` folder next to where you run it; that folder is git-ignored.
 
@@ -106,8 +112,8 @@ Note that `TypeStartFiscalYear` defaults differ: with a non-January fiscal start
 
 | | SQL Server | Power Query | Python |
 |---|---|---|---|
-| Grain | `Second` (default) or `Minute` | `Second` or `Minute` | minute only |
-| Column set | Hour 24/12, AM/PM, 15m-12h bin keys and labels, six-part period of day | same as SQL Server (bin labels always included) | `TimeKey`, `TimeKey15`-`TimeKey720` bin keys, `Bin15Label`-`Bin12hLabel`, four-part `TimeBucket4` |
+| Grain | `Second` (default) or `Minute`; anything else is an error | `Second` or `Minute`; anything else is an error | minute only |
+| Column set | Hour 24/12, AM/PM, 15m-12h bin keys and labels, six-part period of day | same columns, names and order as SQL Server (bin labels always included) | `TimeKey`, `TimeKey15`-`TimeKey720` bin keys, `Bin15Label`-`Bin12hLabel`, four-part `TimeBucket4` |
 | Naming style | `Spaced` (default) or `PascalCase` | `Spaced` (default) or `PascalCase` | PascalCase only |
 
 The Python time generator has its own, smaller schema; it is not a drop-in replacement for the SQL Server / Power Query time table.

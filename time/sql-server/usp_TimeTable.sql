@@ -5,12 +5,16 @@
     T-SQL equivalent of the Power Query time.pq table.
 
     Parameters:
-        @Grain              nvarchar(10) - 'Second' (86,400 rows) or 'Minute' (1,440 rows)
+        @Grain              nvarchar(50) - 'Second' (86,400 rows) or 'Minute' (1,440 rows);
+                                           any other value is rejected (NULL = 'Second')
         @IncludeLabels      bit          - 1 (default) to include bin label columns
-        @ColumnNamingStyle  nvarchar(20) - 'Spaced' (default) or 'PascalCase'
+        @ColumnNamingStyle  nvarchar(50) - 'Spaced' (default) or 'PascalCase'
         @OutputTable        nvarchar(256)- NULL (default) returns result set;
-                                           if set, creates a persistent table (e.g. 'dbo.TimeTable').
-                                           Drops and recreates if the table already exists.
+                                           if set, creates a persistent table (e.g. 'dbo.TimeTable')
+                                           with a primary key on TimeKey. Drops and recreates
+                                           it if it already exists (in one transaction).
+                                           Use 'Table' or 'Schema.Table'; database-qualified
+                                           names are rejected.
 
     Usage:
         -- Return as result set (second grain):
@@ -25,9 +29,11 @@
             @OutputTable = 'dbo.DimTime';
 */
 CREATE OR ALTER PROCEDURE dbo.usp_TimeTable
-    @Grain              nvarchar(10)  = N'Second',
+    -- Wide enough that a mistyped value reaches validation whole instead of
+    -- being silently cut to a valid prefix ('Second    typo' -> 'Second').
+    @Grain              nvarchar(50)  = N'Second',
     @IncludeLabels      bit           = 1,
-    @ColumnNamingStyle  nvarchar(20)  = N'Spaced',
+    @ColumnNamingStyle  nvarchar(50)  = N'Spaced',
     @OutputTable        nvarchar(256) = NULL,
     @Help               bit           = 0
 AS
@@ -65,26 +71,66 @@ PARAMETERS:
     @IncludeLabels      bit = 1             1 to include bin label columns
     @ColumnNamingStyle  nvarchar = Spaced   ''Spaced'' or ''PascalCase''
     @OutputTable        nvarchar = NULL     NULL returns result set; set to create
-                                            a persistent table (e.g. ''dbo.DimTime'').
-                                            Drops and recreates if the table already exists.
+                                            a persistent table (e.g. ''dbo.DimTime'')
+                                            with a primary key on TimeKey. Drops and
+                                            recreates it if it exists (in one transaction).
+                                            Use ''Table'' or ''Schema.Table'' (no database part).
     @Help               bit = 0             1 to show this help text
 ';
         RETURN;
     END;
 
     ---------------------------------------------------------------------------
-    -- Parameter normalization
+    -- Parameter validation and normalization
     ---------------------------------------------------------------------------
-    DECLARE @IsSecond bit = CASE
-        WHEN UPPER(LTRIM(RTRIM(@Grain))) = 'MINUTE' THEN 0 ELSE 1 END;
+    -- @Grain: 'Second' or 'Minute' (case-insensitive; NULL = the default
+    -- 'Second'). Anything else is rejected rather than silently treated as one
+    -- of them (a typo such as 'Minutes' used to return 86,400 second rows).
+    DECLARE @NormGrain nvarchar(50) = UPPER(LTRIM(RTRIM(ISNULL(@Grain, N'Second'))));
+    IF @NormGrain NOT IN (N'SECOND', N'MINUTE')
+    BEGIN
+        RAISERROR(N'Invalid @Grain: %s. Use ''Second'' or ''Minute''.', 16, 1, @Grain);
+        RETURN;
+    END;
+    DECLARE @IsSecond bit = CASE WHEN @NormGrain = N'MINUTE' THEN 0 ELSE 1 END;
+
+    -- Validate @OutputTable up front (same rules as usp_DateTable). Reject > 4
+    -- parts (PARSENAME returns NULL) or an empty part ('.Tbl', 'Tbl.', 'a..b'):
+    -- PARSENAME returns NULL for an empty part and the schema would default to
+    -- dbo, silently replacing dbo.<name>.
+    -- Leading/trailing spaces are dropped first: PARSENAME keeps them, so
+    -- ' DimTime' would otherwise create a separate table named [ DimTime].
+    SET @OutputTable = LTRIM(RTRIM(@OutputTable));
+    IF @OutputTable IS NOT NULL
+        AND (PARSENAME(@OutputTable, 1) IS NULL
+            OR @OutputTable LIKE N'.%'
+            OR @OutputTable LIKE N'%.'
+            OR @OutputTable LIKE N'%..%')
+    BEGIN
+        RAISERROR(N'Invalid @OutputTable name: %s', 16, 1, @OutputTable);
+        RETURN;
+    END;
+
+    -- Only 'Table' or 'Schema.Table' are supported. A database or server part
+    -- ('Db.dbo.Tbl') would otherwise be ignored and the same-named table in the
+    -- CURRENT database dropped and replaced, so reject it rather than guess.
+    IF PARSENAME(@OutputTable, 3) IS NOT NULL
+    BEGIN
+        RAISERROR(N'Invalid @OutputTable name: %s. Use ''Table'' or ''Schema.Table'' and run the procedure in the target database.', 16, 1, @OutputTable);
+        RETURN;
+    END;
 
     DECLARE @RowCount int = CASE WHEN @IsSecond = 1 THEN 86400 ELSE 1440 END;
     DECLARE @rowCountMsg nvarchar(10);
+    DECLARE @OwnTran bit = NULL;
+
+    BEGIN TRY
 
     ---------------------------------------------------------------------------
-    -- Build time spine
+    -- Build time spine (procedure-specific temp table name, so a caller's own
+    -- #TimeTable is neither used nor dropped)
     ---------------------------------------------------------------------------
-    CREATE TABLE #TimeTable (
+    CREATE TABLE #usp_TimeTable_Rows (
         [Time]                  time(0)      NOT NULL,
         [Hour24]                int          NOT NULL,
         [Hour12]                int          NOT NULL,
@@ -216,7 +262,7 @@ PARAMETERS:
             h24 * 60 + m AS mod
         FROM Spine
     )
-    INSERT INTO #TimeTable (
+    INSERT INTO #usp_TimeTable_Rows (
         [Time], [Hour24], [Hour12], [Minute], [Second],
         [AmPm], [Hour12Text], [TimeKey],
         [TimeText], [TimeSeconds], [TimeOfDay],
@@ -347,7 +393,7 @@ PARAMETERS:
     ---------------------------------------------------------------------------
     -- Final output with column naming
     ---------------------------------------------------------------------------
-    DECLARE @NormStyle nvarchar(20) = UPPER(LTRIM(RTRIM(ISNULL(@ColumnNamingStyle, 'Spaced'))));
+    DECLARE @NormStyle nvarchar(50) = UPPER(LTRIM(RTRIM(ISNULL(@ColumnNamingStyle, 'Spaced'))));
     DECLARE @UseSpacedNames bit = CASE
         WHEN @NormStyle LIKE 'PASCAL%' THEN 0
         ELSE 1 END;
@@ -405,43 +451,62 @@ PARAMETERS:
     (N'FifteenMinuteBin',       N'15 Minute Bin',            1),
     (N'FifteenMinuteBinSort',   N'15 Minute Bin Sort',       1);
 
-    -- Build dynamic column list
+    -- Build dynamic column list one column at a time in Ordinal order.
+    -- Variable concatenation in a single SELECT (SELECT @v = @v + ... ORDER BY)
+    -- has no guaranteed order, and STRING_AGG / FOR XML ... .value() would
+    -- raise the minimum version or require QUOTED_IDENTIFIER ON at deploy time.
+    -- The Second column is skipped at minute grain.
     DECLARE @colList nvarchar(max) = N'';
+    DECLARE @colOrd int = 0, @colPiece nvarchar(200);
+    WHILE 1 = 1
+    BEGIN
+        SELECT TOP (1)
+            @colOrd = Ordinal,
+            @colPiece = CASE
+                WHEN @UseSpacedNames = 1 AND PascalName <> SpacedName
+                    THEN QUOTENAME(PascalName) + N' AS ' + QUOTENAME(SpacedName)
+                ELSE QUOTENAME(PascalName)
+            END
+        FROM @Cols
+        WHERE Ordinal > @colOrd
+          AND (IncludeAlways = 1 OR @IncludeLabels = 1)
+          AND NOT (PascalName = N'Second' AND @IsSecond = 0)
+        ORDER BY Ordinal;
 
-    SELECT @colList = @colList +
-        CASE
-            WHEN @UseSpacedNames = 1 AND PascalName <> SpacedName
-                THEN QUOTENAME(PascalName) + N' AS ' + QUOTENAME(SpacedName)
-            ELSE QUOTENAME(PascalName)
-        END + N', '
-    FROM @Cols
-    WHERE IncludeAlways = 1
-        OR (@IncludeLabels = 1 AND IncludeAlways = 0)
-    ORDER BY Ordinal;
+        IF @@ROWCOUNT = 0 BREAK;
+        SET @colList += CASE WHEN @colList = N'' THEN N'' ELSE N', ' END + @colPiece;
+    END;
 
-    -- Exclude Second column for minute grain (PascalName = SpacedName, so never aliased)
-    IF @IsSecond = 0
-        SET @colList = REPLACE(@colList, QUOTENAME(N'Second') + N', ', N'');
-
-    -- Trim trailing comma
-    SET @colList = LEFT(@colList, LEN(@colList) - 1);
-
-    -- Build final SQL
+    -- Build final SQL: SELECT INTO persistent table, or just return result set
     DECLARE @sql nvarchar(max);
 
     IF @OutputTable IS NOT NULL
     BEGIN
+        -- Parse schema and table name (default schema = dbo). The name was
+        -- validated up front, so both parts are guaranteed non-empty here.
         DECLARE @SchemaName sysname = ISNULL(PARSENAME(@OutputTable, 2), N'dbo');
         DECLARE @ObjName   sysname = PARSENAME(@OutputTable, 1);
+        DECLARE @FullName nvarchar(300) = QUOTENAME(@SchemaName) + N'.' + QUOTENAME(@ObjName);
 
-        IF @ObjName IS NULL
-        BEGIN
-            RAISERROR(N'Invalid table name: %s', 16, 1, @OutputTable);
-            DROP TABLE #TimeTable;
-            RETURN;
+        -- Constraint names are limited to 128 characters. For table names that
+        -- would not fit in 'PK_' + name + '_TimeKey', keep the first 100
+        -- characters plus a hash of the full name, so two long names with the
+        -- same prefix still get different constraint names.
+        DECLARE @pkName sysname = CASE
+            WHEN LEN(@ObjName) <= 117 THEN N'PK_' + @ObjName + N'_TimeKey'
+            ELSE N'PK_' + LEFT(@ObjName, 100) + N'_'
+                 + CONVERT(nvarchar(16), CONVERT(char(16), HASHBYTES('SHA2_256', @ObjName), 2))
+                 + N'_TimeKey'
         END;
 
-        DECLARE @FullName nvarchar(256) = QUOTENAME(@SchemaName) + N'.' + QUOTENAME(@ObjName);
+        -- The key column is [TimeKey] in PascalCase output, [Time Key] in Spaced
+        DECLARE @keyCol sysname = CASE WHEN @UseSpacedNames = 1 THEN N'Time Key' ELSE N'TimeKey' END;
+
+        -- Replace the table atomically: if the build fails, the existing table
+        -- is left untouched. Nest inside a caller's transaction via a savepoint.
+        SET @OwnTran = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END;
+        IF @OwnTran = 1 BEGIN TRANSACTION;
+        ELSE SAVE TRANSACTION usp_TimeTable_Output;
 
         IF OBJECT_ID(@FullName) IS NOT NULL
         BEGIN
@@ -449,17 +514,39 @@ PARAMETERS:
             EXEC sp_executesql @sql;
         END;
 
-        SET @sql = N'SELECT ' + @colList + N' INTO ' + @FullName + N' FROM #TimeTable ORDER BY [TimeKey]';
+        SET @sql = N'SELECT ' + @colList + N' INTO ' + @FullName + N' FROM #usp_TimeTable_Rows ORDER BY [TimeKey]';
         EXEC sp_executesql @sql;
         SET @rowCountMsg = CAST(@@ROWCOUNT AS nvarchar(10));
+
+        -- Add primary key on the time key column
+        SET @sql = N'ALTER TABLE ' + @FullName
+            + N' ADD CONSTRAINT ' + QUOTENAME(@pkName)
+            + N' PRIMARY KEY CLUSTERED (' + QUOTENAME(@keyCol) + N')';
+        EXEC sp_executesql @sql;
+
+        IF @OwnTran = 1 COMMIT TRANSACTION;
+        SET @OwnTran = NULL; -- output committed; nothing for CATCH to roll back
 
         PRINT N'Created table ' + @FullName + N' with ' + @rowCountMsg + N' rows.';
     END
     ELSE
     BEGIN
-        SET @sql = N'SELECT ' + @colList + N' FROM #TimeTable ORDER BY [TimeKey]';
+        SET @sql = N'SELECT ' + @colList + N' FROM #usp_TimeTable_Rows ORDER BY [TimeKey]';
         EXEC sp_executesql @sql;
     END;
 
-    DROP TABLE #TimeTable;
+    END TRY
+    BEGIN CATCH
+        -- Undo a half-finished table replacement (only this procedure's own
+        -- work: the whole transaction if we opened it, else back to our savepoint
+        -- when the caller's transaction is still committable), then re-raise the
+        -- original error with its message, severity, and state intact. Temp
+        -- tables created here are dropped automatically when the procedure ends.
+        IF @OwnTran = 1 AND @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        ELSE IF @OwnTran = 0 AND XACT_STATE() = 1
+            ROLLBACK TRANSACTION usp_TimeTable_Output;
+        THROW;
+    END CATCH;
 END;
+

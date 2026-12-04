@@ -1,6 +1,7 @@
 // Evaluates Power Query (M) queries with the mashup engine that ships with
-// Power BI Desktop, for date/tests/test_power_query.py. Compiled on the fly by
-// that test with the .NET Framework C# compiler (csc.exe); not used in CI.
+// Power BI Desktop, for the Power Query tests (date/tests/test_power_query.py,
+// time/tests/test_time_parity.py). Compiled on the fly by mashup.py with the
+// .NET Framework C# compiler (csc.exe); not used in CI.
 //
 //   RunM.exe <PowerBIDesktopBin> <sectionFile> <culture|-> <outDir> <query> [<query> ...]
 //

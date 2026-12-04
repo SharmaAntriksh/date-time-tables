@@ -167,10 +167,13 @@ PARAMETERS:
     -- NULL (not '') for an empty part and ISNULL would then backfill the schema, so
     -- '.DimDate' would otherwise resolve to dbo.DimDate and silently drop/overwrite
     -- a real table of that name; empty parts must be caught by pattern, not PARSENAME.
+    -- Leading/trailing spaces are dropped first: PARSENAME keeps them, so
+    -- ' DimDate' would otherwise create a separate table named [ DimDate].
+    SET @OutputTable = LTRIM(RTRIM(@OutputTable));
     IF @OutputTable IS NOT NULL
         AND (PARSENAME(@OutputTable, 1) IS NULL
-            OR LTRIM(RTRIM(@OutputTable)) LIKE N'.%'
-            OR LTRIM(RTRIM(@OutputTable)) LIKE N'%.'
+            OR @OutputTable LIKE N'.%'
+            OR @OutputTable LIKE N'%.'
             OR @OutputTable LIKE N'%..%')
     BEGIN
         RAISERROR(N'Invalid @OutputTable name: %s', 16, 1, @OutputTable);

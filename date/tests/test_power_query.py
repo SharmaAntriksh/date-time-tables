@@ -3,7 +3,7 @@ Power Query vs Python tests for the date dimension (optional, Windows only).
 
 Evaluates the standalone fn_DateTable.pq and the modular fn_Orchestrate path
 (date/power-query/functions) with the mashup engine bundled with Power BI
-Desktop, and asserts every column matches the standalone Python generator
+Desktop (via tools/pq_runner), and asserts every column matches the standalone Python generator
 (which test_parity.py locks to usp_DateTable). Also checks that names stay
 English under a German locale and that invalid ranges raise clear errors.
 
@@ -16,9 +16,7 @@ if it is not in the default location.
 from __future__ import annotations
 
 import itertools
-import os
 import pathlib
-import subprocess
 import sys
 
 import pandas as pd
@@ -27,28 +25,11 @@ import pytest
 _HERE = pathlib.Path(__file__).resolve().parent
 _PQ_DIR = _HERE.parents[0] / "power-query"
 sys.path.insert(0, str(_HERE.parents[0] / "python"))
+sys.path.insert(0, str(_HERE.parents[1] / "tools" / "pq_runner"))
 from generate_date_table import generate_date_table, WeeklyFiscalConfig  # noqa: E402
+import mashup  # noqa: E402
 
-_BIN_CANDIDATES = [
-    os.environ.get("PBI_DESKTOP_BIN", ""),
-    r"C:\Program Files\Microsoft Power BI Desktop\bin",
-    r"C:\Program Files (x86)\Microsoft Power BI Desktop\bin",
-]
-_CSC = pathlib.Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
-
-
-def _find_bin():
-    for c in _BIN_CANDIDATES:
-        if c and (pathlib.Path(c) / "Microsoft.Data.Mashup.dll").is_file():
-            return pathlib.Path(c)
-    return None
-
-
-_BIN = _find_bin() if sys.platform == "win32" else None
-pytestmark = pytest.mark.skipif(
-    _BIN is None or not _CSC.is_file(),
-    reason="needs Windows with Power BI Desktop (set PBI_DESKTOP_BIN) and the .NET Framework csc.exe",
-)
+pytestmark = pytest.mark.skipif(not mashup.available(), reason=mashup.SKIP_REASON)
 
 # ---------------------------------------------------------------------------
 # Configurations: fiscal start x week rule (with rotating labels, quarter
@@ -100,31 +81,10 @@ def _section(variant: str, queries: dict) -> str:
 @pytest.fixture(scope="module")
 def run_m(tmp_path_factory):
     """Compile the runner once; return run(variant, queries, culture) -> {name: DataFrame | error text}."""
-    work = tmp_path_factory.mktemp("pq")
-    exe = work / "RunM.exe"
-    build = subprocess.run(
-        [str(_CSC), "-nologo", "-platform:x64", f"-out:{exe}",
-         f"-r:{_BIN / 'Microsoft.Data.Mashup.dll'}", str(_HERE / "pq_runner" / "RunM.cs")],
-        capture_output=True, text=True,
-    )
-    assert build.returncode == 0, build.stdout + build.stderr
-
-    counter = itertools.count()
+    runner = mashup.Runner(tmp_path_factory.mktemp("pq"))
 
     def run(variant: str, queries: dict, culture: str = "-") -> dict:
-        out = work / f"{variant}-{culture}-{next(counter)}"
-        out.mkdir()
-        sec = out / "section.m"
-        sec.write_text(_section(variant, queries), encoding="utf-8")
-        p = subprocess.run([str(exe), str(_BIN), str(sec), culture, str(out), *queries],
-                           capture_output=True, text=True, timeout=1800)
-        assert p.returncode == 0, p.stdout + p.stderr
-        results = {}
-        for name in queries:
-            err = out / f"{name}.error.txt"
-            results[name] = (err.read_text(encoding="utf-8") if err.exists()
-                             else pd.read_csv(out / f"{name}.tsv", sep="\t", dtype=str, keep_default_na=False))
-        return results
+        return runner.run(_section(variant, queries), queries, culture)
 
     return run
 

@@ -16,10 +16,10 @@ EXEC dbo.usp_TimeTable @Help = 1;  -- prints usage info
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| @Grain | nvarchar(10) | 'Second' | 'Second' (86,400 rows) or 'Minute' (1,440 rows) |
+| @Grain | nvarchar(50) | 'Second' | 'Second' (86,400 rows) or 'Minute' (1,440 rows), case-insensitive. NULL = 'Second'; any other value raises an error |
 | @IncludeLabels | bit | 1 | Include bin label columns |
-| @ColumnNamingStyle | nvarchar(20) | 'Spaced' | 'Spaced' or 'PascalCase' (accepts partial like 'Pascal') |
-| @OutputTable | nvarchar(256) | NULL | NULL returns result set. Set to a table name to persist (e.g. `'dbo.DimTime'`). Drops and recreates if table already exists |
+| @ColumnNamingStyle | nvarchar(50) | 'Spaced' | 'Spaced' or 'PascalCase' (accepts partial like 'Pascal') |
+| @OutputTable | nvarchar(256) | NULL | NULL returns result set. Set to `'Table'` or `'Schema.Table'` to persist (e.g. `'dbo.DimTime'`), with a clustered primary key on the time key. Drops and recreates if the table already exists. Database-qualified names are rejected |
 | @Help | bit | 0 | 1 to print usage info |
 
 ## Usage Examples
@@ -83,6 +83,9 @@ EXEC dbo.usp_TimeTable @OutputTable = 'dim.Time';
 -- Re-run to refresh (drops and recreates automatically)
 EXEC dbo.usp_TimeTable @OutputTable = 'dbo.DimTime';
 
+-- Database-qualified names are rejected: run the procedure in the target database
+-- EXEC dbo.usp_TimeTable @OutputTable = 'OtherDb.dbo.DimTime';  -- error
+
 -- Persist minute grain with PascalCase
 EXEC dbo.usp_TimeTable
     @Grain             = 'Minute',
@@ -103,7 +106,11 @@ EXEC dbo.usp_TimeTable
     @OutputTable       = 'dbo.DimTime';
 ```
 
+The persisted table gets a clustered primary key named `PK_<table>_TimeKey` on `TimeKey` (`Time Key` with spaced names); very long table names get a shortened, hashed constraint name. The drop and rebuild run in one transaction (or under a savepoint inside the caller's transaction), so if the rebuild fails the existing table is left as it was and the original error is re-raised.
+
 ## Column Reference
+
+Columns are returned in the order listed below (the Power Query version uses the same order).
 
 ### Core Columns (10-11)
 
@@ -133,7 +140,7 @@ EXEC dbo.usp_TimeTable
 
 ### Bin Labels (6 columns, when @IncludeLabels = 1)
 
-NULL when `@IncludeLabels = 0`.
+Omitted when `@IncludeLabels = 0`.
 
 | Column (Spaced) | Column (PascalCase) | Type | Example | Style |
 |---|---|---|---|---|
@@ -215,3 +222,13 @@ INSERT INTO @SixHour VALUES
 | Second grain, without labels | 30 |
 | Minute grain, with labels | 35 |
 | Minute grain, without labels | 29 |
+
+## Tests
+
+`tests/test_usp_TimeTable.sql` checks row counts, keys, golden rows, period boundaries, column names and order in both styles, the primary key, parameter validation, and that a failed rebuild keeps the existing table. Deploy the procedure, then run:
+
+```bash
+sqlcmd -b -d YourDb -i tests/test_usp_TimeTable.sql
+```
+
+It prints `ALL TESTS PASSED`, or returns the failed checks and raises an error. CI runs it on every change under `time/`.

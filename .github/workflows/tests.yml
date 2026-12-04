@@ -4,13 +4,20 @@ on:
   push:
     paths:
       - "date/**"
+      - "time/**"
+      - "tools/**"
       - ".github/workflows/tests.yml"
   pull_request:
     paths:
       - "date/**"
+      - "time/**"
+      - "tools/**"
       - ".github/workflows/tests.yml"
 
 jobs:
+  # The job id and name are kept from when this job only tested the date
+  # table: branch protection rules that require this check match on them.
+  # It now also deploys and tests usp_TimeTable.
   date-tables:
     name: Date dimension tests (SQL + SQL/Python parity)
     runs-on: ubuntu-latest
@@ -64,8 +71,17 @@ jobs:
       - name: Deploy usp_DateTable
         run: $SQLCMD -d TestDB -i date/sql-server/usp_DateTable.sql
 
-      - name: T-SQL regression tests
+      - name: Deploy usp_TimeTable
+        run: $SQLCMD -d TestDB -i time/sql-server/usp_TimeTable.sql
+
+      - name: T-SQL regression tests (date)
         run: $SQLCMD -d TestDB -i date/sql-server/tests/test_usp_DateTable.sql
 
+      - name: T-SQL regression tests (time)
+        run: $SQLCMD -d TestDB -i time/sql-server/tests/test_usp_TimeTable.sql
+
+      # The Power Query tests (date/tests/test_power_query.py and
+      # time/tests/test_time_parity.py) need Power BI Desktop on Windows, so
+      # they skip here.
       - name: Python generator and SQL vs Python parity tests
-        run: pytest -q date/tests
+        run: pytest -q date/tests time/tests

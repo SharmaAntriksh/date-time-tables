@@ -39,6 +39,7 @@ CREATE TABLE #Fail (TestName nvarchar(200), Detail nvarchar(400));
 IF OBJECT_ID('dbo.DimDate_Test')   IS NOT NULL DROP TABLE dbo.DimDate_Test;
 IF OBJECT_ID('dbo.DimDate_Test2')  IS NOT NULL DROP TABLE dbo.DimDate_Test2;
 IF OBJECT_ID('dbo.DimDate_Victim') IS NOT NULL DROP TABLE dbo.DimDate_Victim;
+IF OBJECT_ID('dbo.DimDate_Pad')    IS NOT NULL DROP TABLE dbo.DimDate_Pad;
 IF OBJECT_ID('dbo.DimDate_Tx')     IS NOT NULL DROP TABLE dbo.DimDate_Tx;
 IF OBJECT_ID('dbo.PK_DimDate_Tx_Date') IS NOT NULL DROP TABLE dbo.PK_DimDate_Tx_Date;
 IF OBJECT_ID('tempdb..#DateTable') IS NOT NULL DROP TABLE #DateTable;
@@ -324,6 +325,20 @@ END TRY BEGIN CATCH
 END CATCH;
 IF COL_LENGTH('dbo.DimDate_Victim', 'Sentinel') IS NULL
     INSERT INTO #Fail VALUES ('V6: local same-named table untouched', 'dbo.DimDate_Victim was replaced');
+
+-- V7: surrounding spaces are ignored. PARSENAME keeps them, so
+-- '  dbo.DimDate_Pad  ' used to create a separate table named [DimDate_Pad  ].
+BEGIN TRY
+    EXEC dbo.usp_DateTable @StartDate='2025-01-01', @EndDate='2025-01-03', @AsOfDate='2025-01-01',
+        @OutputTable=N'  dbo.DimDate_Pad  ';
+END TRY BEGIN CATCH
+    INSERT INTO #Fail VALUES ('V7: space-padded @OutputTable', 'error: ' + ERROR_MESSAGE());
+END CATCH;
+IF OBJECT_ID('dbo.DimDate_Pad') IS NULL
+    INSERT INTO #Fail VALUES ('V7: space-padded @OutputTable creates dbo.DimDate_Pad', 'table missing');
+IF EXISTS (SELECT 1 FROM sys.tables WHERE name LIKE N'% DimDate_Pad%' OR name LIKE N'%DimDate_Pad %')
+    INSERT INTO #Fail VALUES ('V7: no table name keeps the spaces', 'space-named table created');
+IF OBJECT_ID('dbo.DimDate_Pad') IS NOT NULL DROP TABLE dbo.DimDate_Pad;
 
 ---------------------------------------------------------------------
 -- CONFIG C: dates before 1900-01-07. T-SQL % is negative for negative
