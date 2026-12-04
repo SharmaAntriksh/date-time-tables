@@ -13,25 +13,32 @@ Standalone script that generates a date dimension table and outputs it as CSV or
 Edit the configuration section at the bottom of `generate_date_table.py`:
 
 ```python
-# =====================================================================
-# Configuration — edit these values
-# =====================================================================
-START_DATE = "2021-01-01"
-END_DATE = "2026-12-31"
-AS_OF_DATE = "2025-04-05"           # or None for today
-FISCAL_START_MONTH = 5              # 1-12
-INCLUDE_CALENDAR = True             # as-of relative columns
-INCLUDE_ISO = True                  # ISO-8601 week columns
-INCLUDE_FISCAL = True               # monthly fiscal columns
-WEEKLY_FISCAL = WeeklyFiscalConfig(
-    enabled=False,
-    first_day_of_week=0,            # 0=Sun, 1=Mon, ... 6=Sat
-    weekly_type="Last",             # "Last" or "Nearest"
-    quarter_week_type="445",        # "445", "454", "544"
-    type_start_fiscal_year=1,       # 0=start-year, 1=end-year
-)
+# ── Date range ────────────────────────────────────────────────────
+START_DATE = "2020-01-01"
+END_DATE = "2025-12-31"
+
+# ── Reference date for relative columns (IsToday, offsets) ────────
+# Set to None to default to END_DATE.
+AS_OF_DATE = None
+
+# ── Fiscal year ───────────────────────────────────────────────────
+FISCAL_START_MONTH = 1          # 1-12  (1 = calendar year)
+
+# ── Column groups to include ──────────────────────────────────────
+INCLUDE_CALENDAR = True         # as-of relative flags & offsets
+INCLUDE_ISO = False             # ISO-8601 week columns
+INCLUDE_FISCAL = True           # monthly fiscal columns
+
+# ── Weekly fiscal (4-4-5) settings ────────────────────────────────
+ENABLE_WEEKLY_FISCAL = False
+FIRST_DAY_OF_WEEK = 0          # 0=Sun, 1=Mon, ... 6=Sat
+WEEKLY_TYPE = "Last"            # "Last" or "Nearest"
+QUARTER_WEEK_TYPE = "445"       # "445", "454", or "544"
+FISCAL_YEAR_LABEL = "end"       # "end" or "start"
+
+# ── Output ────────────────────────────────────────────────────────
 OUTPUT_FORMAT = "parquet"           # "csv" or "parquet"
-OUTPUT_PATH = "output/dates"
+OUTPUT_DIR = "./output"
 ```
 
 Then run:
@@ -39,6 +46,30 @@ Then run:
 ```bash
 python generate_date_table.py
 ```
+
+The table is written to `OUTPUT_DIR/dates.parquet` (or `dates.csv`). An `AS_OF_DATE` outside the date range is clamped to the nearest end of the range, with a warning.
+
+### Programmatic use
+
+The script folder is not a package, so add it to `sys.path` (or run from inside it) and import the function directly:
+
+```python
+import sys
+sys.path.insert(0, "date/python")  # relative to the repo root
+
+from generate_date_table import generate_date_table, WeeklyFiscalConfig
+
+df = generate_date_table(
+    "2021-01-01", "2026-12-31", 5,
+    as_of_date="2025-04-05",
+    include_iso=True,
+    weekly_fiscal_cfg=WeeklyFiscalConfig(enabled=True),
+)
+```
+
+To list every column by group, call `_print_columns()` from the same module.
+
+Columns are always PascalCase. The SQL Server and Power Query versions also offer spaced names (`ColumnNamingStyle = 'Spaced'`, their default); Python does not.
 
 ## Parameters
 
@@ -50,16 +81,17 @@ python generate_date_table.py
 | first_day_of_week | int | 0 | 0=Sunday, 1=Monday, ... 6=Saturday |
 | weekly_type | str | "Last" | "Last" or "Nearest" |
 | quarter_week_type | str | "445" | "445", "454", or "544" |
-| type_start_fiscal_year | int | 1 | 0=start-year, 1=end-year labeling |
+| type_start_fiscal_year | int | 1 | 0=start-year, 1=end-year labeling. The script sets this from `FISCAL_YEAR_LABEL` ("end" = 1, "start" = 0). Note the SQL Server default is 0 |
 
 ### Include Flags
 
-| Flag | Default | Controls |
-|---|---|---|
-| INCLUDE_CALENDAR | True | As-of relative columns (IsToday, offsets, current flags) |
-| INCLUDE_ISO | True | ISO-8601 week columns |
-| INCLUDE_FISCAL | True | Monthly fiscal columns |
-| WEEKLY_FISCAL.enabled | False | Weekly fiscal (4-4-5) columns |
+| Script setting | Function argument | Default | Controls |
+|---|---|---|---|
+| INCLUDE_CALENDAR | include_calendar | True | As-of relative columns (IsToday, offsets, current flags) |
+| INCLUDE_ISO | include_iso | False | ISO-8601 week columns (SQL Server includes them by default) |
+| INCLUDE_FISCAL | include_fiscal | True | Monthly fiscal columns |
+| ENABLE_WEEKLY_FISCAL | weekly_fiscal_cfg.enabled | False | Weekly fiscal (4-4-5) columns |
+| AS_OF_DATE | as_of_date | None (= end date) | Reference date for relative columns |
 
 ## Column Reference
 

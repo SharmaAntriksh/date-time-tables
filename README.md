@@ -4,12 +4,12 @@ Production-ready date and time dimension table generators for business intellige
 
 ## Features
 
-- **Multi-platform** - identical output and column names across SQL Server, Python, and Power Query
-- **Configurable** - toggle calendar, ISO-8601, fiscal, and weekly fiscal (4-4-5/4-5-4/5-4-4) columns independently
+- **Multi-platform** - the date table has the same logic and PascalCase column names in SQL Server, Python, and Power Query (the SQL/Python weekly fiscal columns are checked for parity in CI). The time tables differ by platform: see [Time tables](#time-tables)
+- **Configurable** - toggle ISO-8601, fiscal, and weekly fiscal (4-4-5/4-5-4/5-4-4) column groups (which toggles exist varies by implementation; see [Parameters](#parameters))
 - **Fiscal calendar support** - any fiscal start month, with dedicated fiscal year/quarter/month columns
 - **Weekly fiscal calendars** - 4-4-5, 4-5-4, and 5-4-4 patterns used in retail and enterprise reporting
 - **As-of relative columns** - IsToday, CurrentDayOffset, YearOffset, QuarterOffset, and more
-- **Column naming styles** - choose between `PascalCase` and `Spaced` naming
+- **Column naming styles** - choose between `PascalCase` and `Spaced` naming (SQL Server and Power Query; Python outputs PascalCase)
 
 ## Structure
 
@@ -18,15 +18,18 @@ date-time-tables/
 ├── date/
 │   ├── python/              # Standalone Python generator
 │   ├── sql-server/          # T-SQL stored procedure
-│   └── power-query/
-│       ├── functions/       # Modular building blocks + orchestrator
-│       └── fn_DateTable.pq  # Standalone (all logic in one file)
-├── time/
-│   ├── python/              # Standalone Python generator
-│   ├── sql-server/          # T-SQL stored procedure
-│   └── power-query/         # Power Query function
-└── output/                  # Example output files (Parquet, CSV)
+│   │   └── tests/           # T-SQL regression tests
+│   ├── power-query/
+│   │   ├── functions/       # Modular building blocks + orchestrator
+│   │   └── fn_DateTable.pq  # Standalone (all logic in one file)
+│   └── tests/               # SQL vs Python parity tests (pytest)
+└── time/
+    ├── python/              # Standalone Python generator
+    ├── sql-server/          # T-SQL stored procedure
+    └── power-query/         # Power Query function
 ```
+
+Running a Python generator as a script writes its output to an `output/` folder next to where you run it; that folder is git-ignored.
 
 ## Quick Start
 
@@ -36,30 +39,39 @@ date-time-tables/
 pip install pandas numpy pyarrow
 ```
 
+Each generator is a standalone script: edit the configuration block at the bottom of the file and run it (`python generate_date_table.py`), or import it. The folders are not Python packages, and a `time` package would clash with Python's built-in `time` module, so put the script folders on `sys.path` rather than importing `date.python...` / `time.python...`:
+
 ```python
-from date.python.generate_date_table import generate_date_table
-from time.python.generate_time_table import generate_time_table
+import sys
+sys.path[:0] = ["date/python", "time/python"]  # paths relative to the repo root
+
+from generate_date_table import generate_date_table, WeeklyFiscalConfig
+from generate_time_table import generate_time_table
 
 dates = generate_date_table(
     start_date="2021-01-01",
     end_date="2026-12-31",
-    fiscal_start_month=7
+    fiscal_start_month=7,
+    as_of_date="2025-03-31",   # defaults to end_date when omitted
+    include_iso=True,          # ISO columns are off by default in Python
+    weekly_fiscal_cfg=WeeklyFiscalConfig(enabled=True, quarter_week_type="445"),
 )
 
-times = generate_time_table(grain="minute")
+times = generate_time_table()  # minute grain only (1,440 rows)
 ```
 
 ### SQL Server
 
 ```sql
--- Date dimension
+-- Date dimension (@StartDate, @EndDate and @AsOfDate are required)
 EXEC dbo.usp_DateTable
-    @StartDate = '2021-01-01',
-    @EndDate = '2026-12-31',
+    @StartDate        = '2021-01-01',
+    @EndDate          = '2026-12-31',
+    @AsOfDate         = '2025-03-31',
     @FiscalStartMonth = 7;
 
--- Time dimension
-EXEC dbo.usp_TimeTable @Grain = 'minute';
+-- Time dimension ('Second' is the default grain)
+EXEC dbo.usp_TimeTable @Grain = 'Minute';
 ```
 
 ### Power Query
@@ -68,19 +80,37 @@ Import `fn_DateTable.pq` (standalone) or the modular functions in `functions/` (
 
 ## Parameters
 
-| Parameter | Description | Default |
-|---|---|---|
-| StartDate | Beginning of date range | - |
-| EndDate | End of date range | - |
-| AsOfDate | Reference date for relative columns | Today |
-| FiscalStartMonth | Fiscal year start month (1-12) | 1 |
-| IncludeISO | Include ISO-8601 week columns | true |
-| IncludeFiscal | Include fiscal year columns | true |
-| IncludeWeeklyFiscal | Include 4-4-5 weekly fiscal columns | false |
-| FirstDayOfWeek | 0 = Sunday … 6 = Saturday | 0 |
-| WeeklyType | `Last` or `Nearest` (weekly fiscal) | Last |
-| QuarterWeekType | `445`, `454`, or `544` | 445 |
-| ColumnNamingStyle | `PascalCase` or `Spaced` | PascalCase |
+Date table parameters and their defaults in each implementation. "Required" means the caller must supply a value; "always" means the columns are always included and there is no toggle.
+
+| Parameter | Description | SQL Server | Python | Power Query |
+|---|---|---|---|---|
+| StartDate | Beginning of date range | required | required | required |
+| EndDate | End of date range | required | required | required |
+| AsOfDate | Reference date for relative columns | required | `end_date` | required |
+| FiscalStartMonth | Fiscal year start month (1-12) | 1 | 1 | required |
+| IncludeCalendar | As-of flags and offsets (IsToday, YearOffset, ...) | always | `True` | always |
+| IncludeISO | Include ISO-8601 week columns | 1 | `False` | always |
+| IncludeFiscal | Include monthly fiscal columns | 1 | `True` | always |
+| IncludeWeeklyFiscal | Include 4-4-5 weekly fiscal columns | 0 | `False` | required |
+| FirstDayOfWeek | 0 = Sunday … 6 = Saturday (weekly fiscal) | 0 | 0 | required |
+| WeeklyType | `Last` or `Nearest` (weekly fiscal) | `Last` | `Last` | required |
+| QuarterWeekType | `445`, `454`, or `544` (weekly fiscal) | `445` | `445` | required |
+| TypeStartFiscalYear | 0 = label by start year, 1 = by end year (weekly fiscal) | 0 | 1 | required |
+| ColumnNamingStyle | `PascalCase` or `Spaced` | `Spaced` | PascalCase only | `Spaced` |
+
+In Python the weekly fiscal settings are fields of `WeeklyFiscalConfig` (`enabled`, `first_day_of_week`, `weekly_type`, `quarter_week_type`, `type_start_fiscal_year`), and the include flags are `include_calendar`, `include_iso` and `include_fiscal`.
+
+Note that `TypeStartFiscalYear` defaults differ: with a non-January fiscal start, the same call labels weekly fiscal years differently in SQL Server and Python unless you set it explicitly.
+
+### Time tables
+
+| | SQL Server | Power Query | Python |
+|---|---|---|---|
+| Grain | `Second` (default) or `Minute` | `Second` or `Minute` | minute only |
+| Column set | Hour 24/12, AM/PM, 15m-12h bin keys and labels, six-part period of day | same as SQL Server (bin labels always included) | `TimeKey`, `TimeKey15`-`TimeKey720` bin keys, `Bin15Label`-`Bin12hLabel`, four-part `TimeBucket4` |
+| Naming style | `Spaced` (default) or `PascalCase` | `Spaced` (default) or `PascalCase` | PascalCase only |
+
+The Python time generator has its own, smaller schema; it is not a drop-in replacement for the SQL Server / Power Query time table.
 
 ## Documentation
 

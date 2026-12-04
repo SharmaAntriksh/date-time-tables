@@ -146,7 +146,7 @@ def _write_parquet(df: pd.DataFrame, path: Path) -> Path:
 
 
 # =====================================================================
-# --list-columns
+# Column listing (call _print_columns() from Python; there is no CLI)
 # =====================================================================
 
 _BASE_COLS = [
@@ -166,7 +166,7 @@ _LABEL_COLS = [
 def _print_columns() -> None:
     sections = [
         ("Base (always included)", _BASE_COLS),
-        ("Bin labels (default on, --no-labels to skip)", _LABEL_COLS),
+        ("Bin labels (INCLUDE_LABELS, default on)", _LABEL_COLS),
     ]
     for title, cols in sections:
         print(f"\n  {title}")

@@ -71,7 +71,12 @@ OUTPUT_DIR = "./data/dimensions"
 
 ### Programmatic Use
 
+Run from inside `time/python`, or add it to `sys.path`. Don't import it as `time.python...`: a top-level `time` package clashes with Python's built-in `time` module.
+
 ```python
+import sys
+sys.path.insert(0, "time/python")  # relative to the repo root
+
 from generate_time_table import generate_time_table
 
 # Default (with labels)
@@ -143,4 +148,5 @@ _print_columns()
 ## Notes
 
 - This generator is minute-grain only (1,440 rows). For second-grain (86,400 rows), use the Power Query or SQL Server implementations.
+- Its schema is its own (18 columns, PascalCase only) and does not match the SQL Server / Power Query time table (35-36 columns: 12-hour clock, AM/PM, six-part period of day, spaced or PascalCase names). Don't swap one for the other without remapping columns.
 - The `TimeBucket4` column uses fixed 6-hour segments named Night/Morning/Afternoon/Evening. To customize, edit the `_bucket_names` array in the `generate_time_table()` function.

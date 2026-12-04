@@ -988,16 +988,16 @@ def _write_parquet(df: pd.DataFrame, path: Path, name: str) -> Path:
 
 
 # =====================================================================
-# --list-columns
+# Column listing (call _print_columns() from Python; there is no CLI)
 # =====================================================================
 
 def _print_columns() -> None:
     sections = [
         ("Base (always included)", _BASE_COLS),
-        ("Calendar (--calendar, default on)", _CALENDAR_COLS),
-        ("ISO weeks (--iso)", _ISO_COLS),
-        ("Fiscal (--fiscal, default on)", _FISCAL_COLS),
-        ("Weekly Fiscal 4-4-5 (--weekly-fiscal)", _WEEKLY_FISCAL_COLS),
+        ("Calendar (INCLUDE_CALENDAR, default on)", _CALENDAR_COLS),
+        ("ISO weeks (INCLUDE_ISO, default off)", _ISO_COLS),
+        ("Fiscal (INCLUDE_FISCAL, default on)", _FISCAL_COLS),
+        ("Weekly Fiscal 4-4-5 (ENABLE_WEEKLY_FISCAL, default off)", _WEEKLY_FISCAL_COLS),
     ]
     for title, cols in sections:
         print(f"\n  {title}")
