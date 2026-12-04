@@ -81,8 +81,9 @@ jobs:
         run: $SQLCMD -d TestDB -i time/sql-server/tests/test_usp_TimeTable.sql
 
       # Includes the Python time generator tests and their comparison with
-      # usp_TimeTable. The Power Query tests (date/tests/test_power_query.py and
-      # time/tests/test_time_parity.py) need Power BI Desktop on Windows, so
-      # they skip here.
+      # usp_TimeTable. The Power Query and DAX tests (date/tests/test_power_query.py,
+      # time/tests/test_time_parity.py, date/tests/test_dax.py and
+      # time/tests/test_time_dax.py) need Power BI Desktop on Windows, so they
+      # skip here.
       - name: Python generator and SQL vs Python parity tests
         run: pytest -q date/tests time/tests

@@ -1,0 +1,639 @@
+/*
+    DateTable.dax - Date dimension as a DAX calculated table.
+
+    Same columns and values as usp_DateTable (SQL Server), generate_date_table.py
+    (Python) and fn_DateTable.pq (Power Query) with every column group on:
+    calendar, ISO weeks, monthly fiscal and weekly fiscal (4-4-5).
+
+    HOW TO USE
+        Power BI Desktop: Modeling > New table, paste this whole file, then
+        edit the SETTINGS below. Mark it as a date table on [Date].
+
+    SETTINGS are the VARs right below. Two things a DAX calculated table cannot
+    switch with a setting, because its columns are fixed:
+      - Column names: the last line returns PascalCaseNames or SpacedNames.
+      - Column groups: all are included; delete the lines of a group you do not
+        want from the list you return (each group is marked).
+
+    Dates before 1900: DATE() reads years 0-1899 as 1900-3799, so set such a
+    StartDate by arithmetic, e.g. DATE ( 1900, 1, 1 ) - 31 for 1899-12-01.
+    Range: 0100-01-01 (DAX's earliest date) to 9998-12-31; weekly fiscal
+    columns cover fiscal years 101-9997.
+*/
+-- ============================ SETTINGS ====================================
+VAR StartDate = DATE ( 2020, 1, 1 )         -- first date of the table
+VAR EndDate = DATE ( 2030, 12, 31 )         -- last date (inclusive)
+VAR AsOfDate = TODAY ()                     -- reference date for Is*/Offset columns
+VAR FiscalStartMonth = 1                    -- 1-12; month the fiscal year starts
+VAR FirstDayOfWeek = 0                      -- weekly fiscal weeks: 0 = Sunday .. 6 = Saturday
+VAR WeeklyType = "Last"                     -- "Last" or "Nearest"
+VAR QuarterWeekType = "445"                 -- "445", "454" or "544"
+VAR TypeStartFiscalYear = 0                 -- 0 = label FW years by start year, 1 = by end year
+-- ==========================================================================
+
+-- Normalized settings (same fallbacks as the other implementations)
+VAR _AsOf = INT ( AsOfDate )                -- whole day
+VAR _FY = MIN ( MAX ( INT ( FiscalStartMonth ), 1 ), 12 )
+VAR _FyEndAdd = IF ( _FY = 1, 0, 1 )
+VAR _FDOW = MOD ( INT ( FirstDayOfWeek ), 7 )
+VAR _WT = IF ( UPPER ( TRIM ( WeeklyType ) ) = "NEAREST", "Nearest", "Last" )
+VAR _QWT = IF ( TRIM ( QuarterWeekType ) IN { "445", "454", "544" }, TRIM ( QuarterWeekType ), "445" )
+VAR _TSY = IF ( TypeStartFiscalYear <> 0, 1, 0 )
+VAR _W1 = SWITCH ( _QWT, "544", 5, 4 )
+VAR _W2 = SWITCH ( _QWT, "454", 5, 4 )
+VAR _W3 = 13 - _W1 - _W2
+VAR _MonthNames = "January|February|March|April|May|June|July|August|September|October|November|December"
+VAR _DayNames = "Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday"
+
+-- Month starts are computed as serial numbers from a month index
+-- K = year * 12 + month - 1, with the days-from-civil formula on a year that
+-- starts in March:
+--     365 * INT ( ( K - 2 ) / 12 ) + INT ( ( K - 2 ) / 48 ) - INT ( ( K - 2 ) / 1200 )
+--         + INT ( ( K - 2 ) / 4800 ) + INT ( ( 153 * MOD ( K - 2, 12 ) + 2 ) / 5 ) + _SerialBase
+-- rather than with DATE, EDATE or EOMONTH: DATE ( year, ... ) reads years
+-- 0-1899 as 1900-3799, and EDATE/EOMONTH return wrong days in some years
+-- before 1900 (e.g. 1803). The formula is 693901 at K = 1900 * 12.
+VAR _SerialBase = INT ( DATE ( 1900, 1, 1 ) ) - 693901
+
+-- Weekly fiscal years: start date of each FW year (and of the next one, which
+-- ends it). A FW year starts on the first day of week on or before (Last) or
+-- nearest to (Nearest) the 1st of the fiscal start month. Covers the table's
+-- years and the as-of year, plus the year before the first one (Q1 rows read
+-- its length). Limited to FW years 101-9997: earlier years would need dates
+-- before 0100-01-01, which DAX silently turns into 0100-01-01.
+VAR _OffsetFY = IF ( _FY > 1, 1, 0 )
+VAR _FWLo = MAX ( MIN ( YEAR ( StartDate ), YEAR ( _AsOf ) ) - 2, 101 )
+VAR _FWHi = MIN ( MAX ( YEAR ( EndDate ), YEAR ( _AsOf ) ) + 1, 9997 )
+VAR _FWYears =
+    ADDCOLUMNS (
+        ADDCOLUMNS (
+            GENERATESERIES ( _FWLo, _FWHi, 1 ),
+            "@Start",
+                VAR f = 365 * INT ( ( ( ( [Value] - _OffsetFY * _TSY ) * 12 + _FY - 1 ) - 2 ) / 12 ) + INT ( ( ( ( [Value] - _OffsetFY * _TSY ) * 12 + _FY - 1 ) - 2 ) / 48 ) - INT ( ( ( ( [Value] - _OffsetFY * _TSY ) * 12 + _FY - 1 ) - 2 ) / 1200 ) + INT ( ( ( ( [Value] - _OffsetFY * _TSY ) * 12 + _FY - 1 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( ( [Value] - _OffsetFY * _TSY ) * 12 + _FY - 1 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+                VAR dw = MOD ( f - 1 - _FDOW, 7 ) + 1               -- serial 1 (1899-12-31) is a Sunday
+                RETURN f + IF ( _WT = "Last" || dw < 5, 1 - dw, 8 - dw ),
+            "@NextStart",
+                VAR f = 365 * INT ( ( ( ( [Value] - _OffsetFY * _TSY + 1 ) * 12 + _FY - 1 ) - 2 ) / 12 ) + INT ( ( ( ( [Value] - _OffsetFY * _TSY + 1 ) * 12 + _FY - 1 ) - 2 ) / 48 ) - INT ( ( ( ( [Value] - _OffsetFY * _TSY + 1 ) * 12 + _FY - 1 ) - 2 ) / 1200 ) + INT ( ( ( ( [Value] - _OffsetFY * _TSY + 1 ) * 12 + _FY - 1 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( ( [Value] - _OffsetFY * _TSY + 1 ) * 12 + _FY - 1 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+                VAR dw = MOD ( f - 1 - _FDOW, 7 ) + 1               -- serial 1 (1899-12-31) is a Sunday
+                RETURN f + IF ( _WT = "Last" || dw < 5, 1 - dw, 8 - dw )
+        ),
+        "@Is53", IF ( [@NextStart] - [@Start] >= 371, 1, 0 )
+    )
+-- Global week index reference (weeks counted from 1900-12-30 + first day of week)
+VAR _FWWeekRef = INT ( DATE ( 1900, 12, 30 ) ) + _FDOW
+
+-- As-of reference values (computed from the date itself, so it need not be in the table)
+VAR _AsOfYear = YEAR ( _AsOf )
+VAR _AsOfMonth = MONTH ( _AsOf )
+VAR _AsOfQuarter = QUARTER ( _AsOf )
+VAR _AsOfCalWeekIndex = INT ( ( _AsOf - ( WEEKDAY ( _AsOf, 1 ) - 1 ) - INT ( DATE ( 2000, 1, 2 ) ) ) / 7 )
+VAR _AsOfIsoWeekIndex = INT ( ( _AsOf - ( WEEKDAY ( _AsOf, 2 ) - 1 ) - INT ( DATE ( 2000, 1, 3 ) ) ) / 7 )
+VAR _AsOfFYStartYear = IF ( _AsOfMonth >= _FY, _AsOfYear, _AsOfYear - 1 )
+VAR _AsOfFMonth = MOD ( _AsOfMonth - _FY + 12, 12 ) + 1
+VAR _AsOfFQuarter = INT ( ( _AsOfFMonth - 1 ) / 3 ) + 1
+VAR _AsOfFWWeekIndex = INT ( ( _AsOf - _FWWeekRef ) / 7 ) + 1
+VAR _AsOfFWYear = MAXX ( FILTER ( _FWYears, [@Start] <= _AsOf && [@NextStart] > _AsOf ), [Value] )
+VAR _AsOfFWWeek = INT ( ( _AsOf - MAXX ( FILTER ( _FWYears, [Value] = _AsOfFWYear ), [@Start] ) ) / 7 ) + 1
+VAR _AsOfFWQuarter = IF ( _AsOfFWWeek > 52, 4, INT ( ( _AsOfFWWeek + 12 ) / 13 ) )
+VAR _AsOfFWWeekInQ = IF ( _AsOfFWWeek > 52, 14, _AsOfFWWeek - 13 * ( _AsOfFWQuarter - 1 ) )
+VAR _AsOfFWMonth = ( _AsOfFWQuarter - 1 ) * 3 + IF ( _AsOfFWWeekInQ <= _W1, 1, IF ( _AsOfFWWeekInQ <= _W1 + _W2, 2, 3 ) )
+VAR _AsOfFWMonthIndex = IF ( ISBLANK ( _AsOfFWYear ), BLANK (), _AsOfFWYear * 12 - 1 + _AsOfFWMonth )
+VAR _AsOfFWQuarterIndex = IF ( ISBLANK ( _AsOfFWYear ), BLANK (), _AsOfFWYear * 4 - 1 + _AsOfFWQuarter )
+
+VAR _Dates =
+    CALENDAR (
+        StartDate,
+        IF (
+            EndDate < StartDate,
+            ERROR ( "EndDate must be on or after StartDate." ),
+            -- later dates overflow columns such as NextBusinessDay, as in usp_DateTable
+            IF ( EndDate >= DATE ( 9999, 1, 1 ), ERROR ( "EndDate must be on or before 9998-12-31." ), EndDate )
+        )
+    )
+
+VAR _Table =
+    GENERATE (
+        _Dates,
+        VAR d = INT ( [Date] )
+        -- ---------------- Calendar ----------------
+        VAR y = YEAR ( d )
+        VAR m = MONTH ( d )
+        VAR dd = DAY ( d )
+        VAR q = INT ( ( m - 1 ) / 3 ) + 1
+        VAR dow = WEEKDAY ( d, 1 ) - 1                       -- 0 = Sunday .. 6 = Saturday
+        VAR monthName = PATHITEM ( _MonthNames, m )
+        VAR monthShort = LEFT ( monthName, 3 )
+        VAR dayName = PATHITEM ( _DayNames, dow + 1 )
+        VAR monthStart = d - dd + 1
+        VAR k = y * 12 + m - 1                              -- month index (see _SerialBase)
+        VAR monthEnd = 365 * INT ( ( ( k + 1 ) - 2 ) / 12 ) + INT ( ( ( k + 1 ) - 2 ) / 48 ) - INT ( ( ( k + 1 ) - 2 ) / 1200 ) + INT ( ( ( k + 1 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( k + 1 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - 1
+        VAR yearStart = 365 * INT ( ( ( y * 12 ) - 2 ) / 12 ) + INT ( ( ( y * 12 ) - 2 ) / 48 ) - INT ( ( ( y * 12 ) - 2 ) / 1200 ) + INT ( ( ( y * 12 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( y * 12 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR yearEnd = 365 * INT ( ( ( y * 12 + 12 ) - 2 ) / 12 ) + INT ( ( ( y * 12 + 12 ) - 2 ) / 48 ) - INT ( ( ( y * 12 + 12 ) - 2 ) / 1200 ) + INT ( ( ( y * 12 + 12 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( y * 12 + 12 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - 1
+        VAR qK = k - MOD ( m - 1, 3 )
+        VAR quarterStart = 365 * INT ( ( qK - 2 ) / 12 ) + INT ( ( qK - 2 ) / 48 ) - INT ( ( qK - 2 ) / 1200 ) + INT ( ( qK - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( qK - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR quarterEnd = 365 * INT ( ( ( qK + 3 ) - 2 ) / 12 ) + INT ( ( ( qK + 3 ) - 2 ) / 48 ) - INT ( ( ( qK + 3 ) - 2 ) / 1200 ) + INT ( ( ( qK + 3 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( qK + 3 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - 1
+        VAR dayOfYear = d - yearStart + 1
+        VAR calWeekStart = d - dow
+        VAR calWeekEnd = calWeekStart + 6
+        VAR jan1Dow = WEEKDAY ( yearStart, 1 ) - 1
+        VAR calWeekIndex = INT ( ( calWeekStart - INT ( DATE ( 2000, 1, 2 ) ) ) / 7 )
+        VAR isMonthEnd = d = monthEnd
+        -- Same day 1, 3 and 12 months back, clamped to that month's last day
+        -- (its last day if this is a month end)
+        VAR pm1 = 365 * INT ( ( ( k - 1 ) - 2 ) / 12 ) + INT ( ( ( k - 1 ) - 2 ) / 48 ) - INT ( ( ( k - 1 ) - 2 ) / 1200 ) + INT ( ( ( k - 1 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( k - 1 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR pmLen1 = monthStart - pm1
+        VAR pm3 = 365 * INT ( ( ( k - 3 ) - 2 ) / 12 ) + INT ( ( ( k - 3 ) - 2 ) / 48 ) - INT ( ( ( k - 3 ) - 2 ) / 1200 ) + INT ( ( ( k - 3 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( k - 3 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR pmLen3 = 365 * INT ( ( ( k - 2 ) - 2 ) / 12 ) + INT ( ( ( k - 2 ) - 2 ) / 48 ) - INT ( ( ( k - 2 ) - 2 ) / 1200 ) + INT ( ( ( k - 2 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( k - 2 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - pm3
+        VAR pm12 = 365 * INT ( ( ( k - 12 ) - 2 ) / 12 ) + INT ( ( ( k - 12 ) - 2 ) / 48 ) - INT ( ( ( k - 12 ) - 2 ) / 1200 ) + INT ( ( ( k - 12 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( k - 12 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR pmLen12 = 365 * INT ( ( ( k - 11 ) - 2 ) / 12 ) + INT ( ( ( k - 11 ) - 2 ) / 48 ) - INT ( ( ( k - 11 ) - 2 ) / 1200 ) + INT ( ( ( k - 11 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( k - 11 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - pm12
+        VAR prevMonth = pm1 + IF ( isMonthEnd, pmLen1, MIN ( dd, pmLen1 ) ) - 1
+        VAR prevQuarter = pm3 + IF ( isMonthEnd, pmLen3, MIN ( dd, pmLen3 ) ) - 1
+        VAR prevYear = pm12 + IF ( isMonthEnd, pmLen12, MIN ( dd, pmLen12 ) ) - 1
+        -- ---------------- ISO weeks ----------------
+        VAR isoWeekStart = d - ( WEEKDAY ( d, 2 ) - 1 )
+        VAR isoWeekEnd = isoWeekStart + 6
+        VAR isoWeekIndex = INT ( ( isoWeekStart - INT ( DATE ( 2000, 1, 3 ) ) ) / 7 )
+        VAR isoThursday = isoWeekStart + 3                  -- the ISO year is the Thursday's year
+        VAR isoYearStart = 365 * INT ( ( ( YEAR ( isoThursday ) * 12 ) - 2 ) / 12 ) + INT ( ( ( YEAR ( isoThursday ) * 12 ) - 2 ) / 48 ) - INT ( ( ( YEAR ( isoThursday ) * 12 ) - 2 ) / 1200 ) + INT ( ( ( YEAR ( isoThursday ) * 12 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( YEAR ( isoThursday ) * 12 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        -- ---------------- Monthly fiscal ----------------
+        VAR fyStartYear = IF ( m >= _FY, y, y - 1 )
+        VAR fMonth = MOD ( m - _FY + 12, 12 ) + 1
+        VAR fQuarter = INT ( ( fMonth - 1 ) / 3 ) + 1
+        VAR fYear = fyStartYear + _FyEndAdd
+        VAR fyK = k - ( fMonth - 1 )
+        VAR fyStart = 365 * INT ( ( fyK - 2 ) / 12 ) + INT ( ( fyK - 2 ) / 48 ) - INT ( ( fyK - 2 ) / 1200 ) + INT ( ( fyK - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( fyK - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR fyEnd = 365 * INT ( ( ( fyK + 12 ) - 2 ) / 12 ) + INT ( ( ( fyK + 12 ) - 2 ) / 48 ) - INT ( ( ( fyK + 12 ) - 2 ) / 1200 ) + INT ( ( ( fyK + 12 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( fyK + 12 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - 1
+        VAR fqStart = 365 * INT ( ( ( fyK + ( fQuarter - 1 ) * 3 ) - 2 ) / 12 ) + INT ( ( ( fyK + ( fQuarter - 1 ) * 3 ) - 2 ) / 48 ) - INT ( ( ( fyK + ( fQuarter - 1 ) * 3 ) - 2 ) / 1200 ) + INT ( ( ( fyK + ( fQuarter - 1 ) * 3 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( fyK + ( fQuarter - 1 ) * 3 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase
+        VAR fqEnd = 365 * INT ( ( ( fyK + fQuarter * 3 ) - 2 ) / 12 ) + INT ( ( ( fyK + fQuarter * 3 ) - 2 ) / 48 ) - INT ( ( ( fyK + fQuarter * 3 ) - 2 ) / 1200 ) + INT ( ( ( fyK + fQuarter * 3 ) - 2 ) / 4800 ) + INT ( ( 153 * MOD ( ( ( fyK + fQuarter * 3 ) - 2 ), 12 ) + 2 ) / 5 ) + _SerialBase - 1
+        -- ---------------- Weekly fiscal ----------------
+        VAR fwYear0 = MAXX ( FILTER ( _FWYears, [@Start] <= d ), [Value] )
+        VAR fwNext = MAXX ( FILTER ( _FWYears, [Value] = fwYear0 ), [@NextStart] )
+        VAR fwYear =
+            IF (
+                ISBLANK ( fwYear0 ) || d >= fwNext,
+                ERROR ( "Weekly fiscal columns cover fiscal years 101-9997 only. Narrow the date range or delete those columns." ),
+                fwYear0
+            )
+        VAR fwStart = MAXX ( FILTER ( _FWYears, [Value] = fwYear ), [@Start] )
+        VAR fwEnd = fwNext - 1
+        VAR fwIs53 = fwNext - fwStart >= 371
+        VAR fwDayOfYear = d - fwStart + 1
+        VAR fwWeek = INT ( ( fwDayOfYear - 1 ) / 7 ) + 1
+        VAR fwPeriod = IF ( fwWeek > 52, 13, INT ( ( fwWeek + 3 ) / 4 ) )
+        VAR fwQuarter = IF ( fwWeek > 52, 4, INT ( ( fwWeek + 12 ) / 13 ) )
+        VAR fwWeekInQ = IF ( fwWeek > 52, 14, fwWeek - 13 * ( fwQuarter - 1 ) )
+        VAR fwMonthInQ = IF ( fwWeekInQ <= _W1, 1, IF ( fwWeekInQ <= _W1 + _W2, 2, 3 ) )
+        VAR fwMonth = ( fwQuarter - 1 ) * 3 + fwMonthInQ
+        VAR fwWeekDay = MOD ( dow - _FDOW, 7 ) + 1
+        VAR fwWeekStart = d - ( fwWeekDay - 1 )
+        VAR fwWeekEnd = fwWeekStart + 6
+        VAR fwWeekInMonth = SWITCH ( fwMonthInQ, 1, fwWeekInQ, 2, fwWeekInQ - _W1, fwWeekInQ - _W1 - _W2 )
+        VAR fwDayOfMonth = ( fwWeekInMonth - 1 ) * 7 + fwWeekDay
+        VAR fwDayOfQuarter = ( fwWeekInQ - 1 ) * 7 + fwWeekDay
+        VAR fwMonthStart = d - ( fwDayOfMonth - 1 )
+        VAR fwQuarterStart = d - ( fwDayOfQuarter - 1 )
+        VAR fwMonthDays = ( SWITCH ( fwMonthInQ, 1, _W1, 2, _W2, _W3 ) + IF ( fwMonthInQ = 3 && fwQuarter = 4 && fwIs53, 1, 0 ) ) * 7
+        VAR fwQuarterDays = ( 13 + IF ( fwQuarter = 4 && fwIs53, 1, 0 ) ) * 7
+        -- Previous fiscal month/quarter: same day number, clamped to its last day
+        VAR prevMInQ = IF ( fwMonthInQ = 1, 3, fwMonthInQ - 1 )
+        VAR prevMQuarter0 = IF ( fwMonthInQ = 1, fwQuarter - 1, fwQuarter )
+        VAR prevMYear = IF ( prevMQuarter0 = 0, fwYear - 1, fwYear )
+        VAR prevMQuarter = IF ( prevMQuarter0 = 0, 4, prevMQuarter0 )
+        VAR prevMIs53 = MAXX ( FILTER ( _FWYears, [Value] = prevMYear ), [@Is53] ) = 1
+        VAR prevMonthLen = ( SWITCH ( prevMInQ, 1, _W1, 2, _W2, _W3 ) + IF ( prevMInQ = 3 && prevMQuarter = 4 && prevMIs53, 1, 0 ) ) * 7
+        VAR fwPrevMonth = IF ( fwDayOfMonth = fwMonthDays || fwDayOfMonth > prevMonthLen, d - fwDayOfMonth, d - prevMonthLen )
+        VAR prevQIs53 = MAXX ( FILTER ( _FWYears, [Value] = fwYear - 1 ), [@Is53] ) = 1
+        VAR prevQuarterLen = IF ( fwQuarter = 1 && prevQIs53, 98, 91 )
+        VAR fwPrevQuarter = IF ( fwDayOfQuarter = fwQuarterDays || fwDayOfQuarter > prevQuarterLen, d - fwDayOfQuarter, d - prevQuarterLen )
+        VAR fwWeekIndex = INT ( ( d - _FWWeekRef ) / 7 ) + 1
+        VAR fwMonthMid = fwMonthStart + INT ( fwMonthDays / 2 )
+        VAR fwMonthMidShort = LEFT ( PATHITEM ( _MonthNames, MONTH ( fwMonthMid ) ), 3 )
+        VAR fwMonthIndex = fwYear * 12 - 1 + fwMonth
+        VAR fwQuarterIndex = fwYear * 4 - 1 + fwQuarter
+        RETURN
+            ROW (
+                -- Calendar
+                "DateKey", y * 10000 + m * 100 + dd,
+                "DateSerialNumber", d,
+                "Year", y,
+                "Month", m,
+                "Day", dd,
+                "Quarter", q,
+                "MonthName", monthName,
+                "MonthShort", monthShort,
+                "DayName", dayName,
+                "DayShort", LEFT ( dayName, 3 ),
+                "DayOfYear", dayOfYear,
+                "MonthYear", monthShort & " " & y,
+                "MonthYearKey", y * 100 + m,
+                "YearQuarterKey", y * 10 + q,
+                "QuarterYear", "Q" & q & " " & y,
+                "CalendarMonthIndex", y * 12 + m,
+                "CalendarQuarterIndex", y * 4 + q,
+                "DayOfWeek", dow,
+                "IsWeekend", dow = 0 || dow = 6,
+                "IsBusinessDay", dow <> 0 && dow <> 6,
+                "MonthStartDate", [Date] - ( dd - 1 ),
+                "MonthEndDate", [Date] + ( monthEnd - d ),
+                "QuarterStartDate", [Date] - ( d - quarterStart ),
+                "QuarterEndDate", [Date] + ( quarterEnd - d ),
+                "IsMonthStart", dd = 1,
+                "IsMonthEnd", isMonthEnd,
+                "IsQuarterStart", d = quarterStart,
+                "IsQuarterEnd", d = quarterEnd,
+                "IsYearStart", m = 1 && dd = 1,
+                "IsYearEnd", m = 12 && dd = 31,
+                "WeekOfMonth", INT ( ( dd - 1 ) / 7 ) + 1,
+                "CalendarWeekStartDate", [Date] - dow,
+                "CalendarWeekEndDate", [Date] - dow + 6,
+                "CalendarWeekNumber", INT ( ( dayOfYear + jan1Dow - 1 ) / 7 ) + 1,
+                "CalendarWeekIndex", calWeekIndex,
+                "CalendarWeekDateRange",
+                    LEFT ( PATHITEM ( _MonthNames, MONTH ( calWeekStart ) ), 3 ) & " " & FORMAT ( DAY ( calWeekStart ), "00" ) & " - "
+                        & LEFT ( PATHITEM ( _MonthNames, MONTH ( calWeekEnd ) ), 3 ) & " " & FORMAT ( DAY ( calWeekEnd ), "00" ) & ", " & YEAR ( calWeekEnd ),
+                "CalendarWeekOffset", calWeekIndex - _AsOfCalWeekIndex,
+                "NextBusinessDay", [Date] + SWITCH ( dow, 5, 3, 6, 2, 1 ),
+                "PreviousBusinessDay", [Date] - SWITCH ( dow, 0, 2, 1, 3, 1 ),
+                "IsToday", d = _AsOf,
+                "IsCurrentYear", y = _AsOfYear,
+                "IsCurrentMonth", y = _AsOfYear && m = _AsOfMonth,
+                "IsCurrentQuarter", y = _AsOfYear && q = _AsOfQuarter,
+                "CurrentDayOffset", d - _AsOf,
+                "YearOffset", y - _AsOfYear,
+                "CalendarMonthOffset", ( y * 12 + m ) - ( _AsOfYear * 12 + _AsOfMonth ),
+                "CalendarQuarterOffset", ( y * 4 + q ) - ( _AsOfYear * 4 + _AsOfQuarter ),
+                "YearStartDate", [Date] - ( d - yearStart ),
+                "YearEndDate", [Date] + ( yearEnd - d ),
+                "MonthDays", monthEnd - monthStart + 1,
+                "QuarterDays", quarterEnd - quarterStart + 1,
+                "YearDays", yearEnd - yearStart + 1,
+                "DayOfQuarter", d - quarterStart + 1,
+                "DatePreviousWeek", [Date] - 7,
+                "DatePreviousMonth", [Date] - ( d - prevMonth ),
+                "DatePreviousQuarter", [Date] - ( d - prevQuarter ),
+                "DatePreviousYear", [Date] - ( d - prevYear ),
+                -- ISO weeks
+                "ISOWeekNumber", INT ( ( isoThursday - isoYearStart ) / 7 ) + 1,
+                "ISOYear", YEAR ( isoThursday ),
+                "ISOWeekStartDate", [Date] - ( WEEKDAY ( d, 2 ) - 1 ),
+                "ISOWeekEndDate", [Date] - ( WEEKDAY ( d, 2 ) - 1 ) + 6,
+                "ISOYearWeekIndex", isoWeekIndex,
+                "ISOWeekOffset", isoWeekIndex - _AsOfIsoWeekIndex,
+                "ISOWeekDateRange",
+                    LEFT ( PATHITEM ( _MonthNames, MONTH ( isoWeekStart ) ), 3 ) & " " & FORMAT ( DAY ( isoWeekStart ), "00" ) & " - "
+                        & LEFT ( PATHITEM ( _MonthNames, MONTH ( isoWeekEnd ) ), 3 ) & " " & FORMAT ( DAY ( isoWeekEnd ), "00" ) & ", " & YEAR ( isoWeekEnd ),
+                -- Monthly fiscal
+                "FiscalYearStartYear", fyStartYear,
+                "FiscalMonthNumber", fMonth,
+                "FiscalQuarterNumber", fQuarter,
+                "FiscalYear", fYear,
+                "FiscalYearRange", IF ( _FY = 1, "" & fyStartYear, fyStartYear & "-" & fYear ),
+                "FiscalYearLabel", "FY " & fYear,
+                "FiscalQuarterLabel", "Q" & fQuarter & " FY" & fYear,
+                "FiscalMonthName", monthName,
+                "FiscalMonthShort", monthShort,
+                "FiscalMonthIndex", fyStartYear * 12 + fMonth,
+                "FiscalQuarterIndex", fyStartYear * 4 + fQuarter,
+                "FiscalYearStartDate", [Date] - ( d - fyStart ),
+                "FiscalYearEndDate", [Date] + ( fyEnd - d ),
+                "FiscalQuarterStartDate", [Date] - ( d - fqStart ),
+                "FiscalQuarterEndDate", [Date] + ( fqEnd - d ),
+                "IsFiscalYearStart", d = fyStart,
+                "IsFiscalYearEnd", d = fyEnd,
+                "IsFiscalQuarterStart", d = fqStart,
+                "IsFiscalQuarterEnd", d = fqEnd,
+                "FiscalMonthOffset", ( fyStartYear * 12 + fMonth ) - ( _AsOfFYStartYear * 12 + _AsOfFMonth ),
+                "FiscalQuarterOffset", ( fyStartYear * 4 + fQuarter ) - ( _AsOfFYStartYear * 4 + _AsOfFQuarter ),
+                "FiscalQuarterDays", fqEnd - fqStart + 1,
+                "FiscalYearDays", fyEnd - fyStart + 1,
+                "FiscalDayOfQuarter", d - fqStart + 1,
+                "FiscalDayOfYear", d - fyStart + 1,
+                "FiscalYearOffset", fYear - ( _AsOfFYStartYear + _FyEndAdd ),
+                -- Weekly fiscal
+                "FWYearNumber", fwYear,
+                "FWStartOfYear", [Date] - ( d - fwStart ),
+                "FWEndOfYear", [Date] + ( fwEnd - d ),
+                "FWYearLabel", "FY " & fwYear,
+                "FWDayOfYear", fwDayOfYear,
+                "FWWeekNumber", fwWeek,
+                "FWPeriodNumber", fwPeriod,
+                "FWQuarterNumber", fwQuarter,
+                "FWWeekInQuarterNumber", fwWeekInQ,
+                "FWMonthNumber", fwMonth,
+                "FWQuarterIndex", fwQuarterIndex,
+                "FWMonthIndex", fwMonthIndex,
+                "FWWeekDayNumber", fwWeekDay,
+                "FWWeekDayNameShort", LEFT ( dayName, 3 ),
+                "FWStartOfWeek", [Date] - ( fwWeekDay - 1 ),
+                "FWEndOfWeek", [Date] - ( fwWeekDay - 1 ) + 6,
+                "FWIsWorkingDay", dow >= 1 && dow <= 5,
+                "FWDayType", IF ( dow >= 1 && dow <= 5, "Working Day", "Non-Working Day" ),
+                "FWStartOfMonth", [Date] - ( fwDayOfMonth - 1 ),
+                "FWEndOfMonth", [Date] - ( fwDayOfMonth - 1 ) + fwMonthDays - 1,
+                "FWDayOfMonth", fwDayOfMonth,
+                "FWStartOfQuarter", [Date] - ( fwDayOfQuarter - 1 ),
+                "FWEndOfQuarter", [Date] - ( fwDayOfQuarter - 1 ) + fwQuarterDays - 1,
+                "FWDayOfQuarter", fwDayOfQuarter,
+                "FWWeekIndex", fwWeekIndex,
+                "FWQuarterLabel", "FQ" & fwQuarter & " - " & fwYear,
+                "FWWeekLabel", "FW" & FORMAT ( fwWeek, "00" ) & " - " & fwYear,
+                "FWWeekDateRange",
+                    LEFT ( PATHITEM ( _MonthNames, MONTH ( fwWeekStart ) ), 3 ) & " " & FORMAT ( DAY ( fwWeekStart ), "00" ) & " - "
+                        & LEFT ( PATHITEM ( _MonthNames, MONTH ( fwWeekEnd ) ), 3 ) & " " & FORMAT ( DAY ( fwWeekEnd ), "00" ) & ", " & YEAR ( fwWeekEnd ),
+                "FWPeriodLabel", "P" & FORMAT ( fwPeriod, "00" ) & " - " & fwYear,
+                "FWMonthLabel", "FM " & fwMonthMidShort & " - " & fwYear,
+                "FWYearMonthLabel", "FM " & fwMonthMidShort & " " & YEAR ( fwMonthMid ),
+                "FWWeekOffset", fwWeekIndex - _AsOfFWWeekIndex,
+                "FWMonthOffset", IF ( ISBLANK ( _AsOfFWMonthIndex ), BLANK (), fwMonthIndex - _AsOfFWMonthIndex ),
+                "FWQuarterOffset", IF ( ISBLANK ( _AsOfFWQuarterIndex ), BLANK (), fwQuarterIndex - _AsOfFWQuarterIndex ),
+                "FWMonthDays", fwMonthDays,
+                "FWQuarterDays", fwQuarterDays,
+                "FWYearDays", fwEnd - fwStart + 1,
+                "FWDatePreviousMonth", [Date] - ( d - fwPrevMonth ),
+                "FWDatePreviousQuarter", [Date] - ( d - fwPrevQuarter ),
+                "WeeklyFiscalSystem", "Weekly (" & _QWT & " " & _WT & ")"
+            )
+    )
+
+-- Final columns, in the same order as usp_DateTable. Delete the lines of a
+-- group you do not want from the list you return.
+VAR PascalCaseNames =
+    SELECTCOLUMNS (
+        _Table,
+        -- Calendar
+        "Date", [Date],
+        "Year", [Year],
+        "Month", [Month],
+        "Day", [Day],
+        "Quarter", [Quarter],
+        "DateKey", [DateKey],
+        "DateSerialNumber", [DateSerialNumber],
+        "MonthName", [MonthName],
+        "MonthShort", [MonthShort],
+        "DayName", [DayName],
+        "DayShort", [DayShort],
+        "DayOfYear", [DayOfYear],
+        "MonthYear", [MonthYear],
+        "MonthYearKey", [MonthYearKey],
+        "YearQuarterKey", [YearQuarterKey],
+        "QuarterYear", [QuarterYear],
+        "CalendarMonthIndex", [CalendarMonthIndex],
+        "CalendarQuarterIndex", [CalendarQuarterIndex],
+        "DayOfWeek", [DayOfWeek],
+        "IsWeekend", [IsWeekend],
+        "IsBusinessDay", [IsBusinessDay],
+        "MonthStartDate", [MonthStartDate],
+        "MonthEndDate", [MonthEndDate],
+        "QuarterStartDate", [QuarterStartDate],
+        "QuarterEndDate", [QuarterEndDate],
+        "IsMonthStart", [IsMonthStart],
+        "IsMonthEnd", [IsMonthEnd],
+        "IsQuarterStart", [IsQuarterStart],
+        "IsQuarterEnd", [IsQuarterEnd],
+        "IsYearStart", [IsYearStart],
+        "IsYearEnd", [IsYearEnd],
+        "WeekOfMonth", [WeekOfMonth],
+        "CalendarWeekStartDate", [CalendarWeekStartDate],
+        "CalendarWeekEndDate", [CalendarWeekEndDate],
+        "CalendarWeekNumber", [CalendarWeekNumber],
+        "CalendarWeekIndex", [CalendarWeekIndex],
+        "CalendarWeekDateRange", [CalendarWeekDateRange],
+        "CalendarWeekOffset", [CalendarWeekOffset],
+        "NextBusinessDay", [NextBusinessDay],
+        "PreviousBusinessDay", [PreviousBusinessDay],
+        "IsToday", [IsToday],
+        "IsCurrentYear", [IsCurrentYear],
+        "IsCurrentMonth", [IsCurrentMonth],
+        "IsCurrentQuarter", [IsCurrentQuarter],
+        "CurrentDayOffset", [CurrentDayOffset],
+        "YearOffset", [YearOffset],
+        "CalendarMonthOffset", [CalendarMonthOffset],
+        "CalendarQuarterOffset", [CalendarQuarterOffset],
+        "YearStartDate", [YearStartDate],
+        "YearEndDate", [YearEndDate],
+        "MonthDays", [MonthDays],
+        "QuarterDays", [QuarterDays],
+        "YearDays", [YearDays],
+        "DayOfQuarter", [DayOfQuarter],
+        "DatePreviousWeek", [DatePreviousWeek],
+        "DatePreviousMonth", [DatePreviousMonth],
+        "DatePreviousQuarter", [DatePreviousQuarter],
+        "DatePreviousYear", [DatePreviousYear],
+        -- ISO weeks
+        "ISOWeekNumber", [ISOWeekNumber],
+        "ISOYear", [ISOYear],
+        "ISOWeekStartDate", [ISOWeekStartDate],
+        "ISOWeekEndDate", [ISOWeekEndDate],
+        "ISOYearWeekIndex", [ISOYearWeekIndex],
+        "ISOWeekOffset", [ISOWeekOffset],
+        "ISOWeekDateRange", [ISOWeekDateRange],
+        -- Monthly fiscal
+        "FiscalYearStartYear", [FiscalYearStartYear],
+        "FiscalMonthNumber", [FiscalMonthNumber],
+        "FiscalQuarterNumber", [FiscalQuarterNumber],
+        "FiscalYear", [FiscalYear],
+        "FiscalYearRange", [FiscalYearRange],
+        "FiscalYearLabel", [FiscalYearLabel],
+        "FiscalQuarterLabel", [FiscalQuarterLabel],
+        "FiscalMonthName", [FiscalMonthName],
+        "FiscalMonthShort", [FiscalMonthShort],
+        "FiscalMonthIndex", [FiscalMonthIndex],
+        "FiscalQuarterIndex", [FiscalQuarterIndex],
+        "FiscalYearStartDate", [FiscalYearStartDate],
+        "FiscalYearEndDate", [FiscalYearEndDate],
+        "FiscalQuarterStartDate", [FiscalQuarterStartDate],
+        "FiscalQuarterEndDate", [FiscalQuarterEndDate],
+        "IsFiscalYearStart", [IsFiscalYearStart],
+        "IsFiscalYearEnd", [IsFiscalYearEnd],
+        "IsFiscalQuarterStart", [IsFiscalQuarterStart],
+        "IsFiscalQuarterEnd", [IsFiscalQuarterEnd],
+        "FiscalMonthOffset", [FiscalMonthOffset],
+        "FiscalQuarterOffset", [FiscalQuarterOffset],
+        "FiscalQuarterDays", [FiscalQuarterDays],
+        "FiscalYearDays", [FiscalYearDays],
+        "FiscalDayOfQuarter", [FiscalDayOfQuarter],
+        "FiscalDayOfYear", [FiscalDayOfYear],
+        "FiscalYearOffset", [FiscalYearOffset],
+        -- Weekly fiscal
+        "FWYearNumber", [FWYearNumber],
+        "FWStartOfYear", [FWStartOfYear],
+        "FWEndOfYear", [FWEndOfYear],
+        "FWYearLabel", [FWYearLabel],
+        "FWDayOfYear", [FWDayOfYear],
+        "FWWeekNumber", [FWWeekNumber],
+        "FWPeriodNumber", [FWPeriodNumber],
+        "FWQuarterNumber", [FWQuarterNumber],
+        "FWWeekInQuarterNumber", [FWWeekInQuarterNumber],
+        "FWMonthNumber", [FWMonthNumber],
+        "FWQuarterIndex", [FWQuarterIndex],
+        "FWMonthIndex", [FWMonthIndex],
+        "FWWeekDayNumber", [FWWeekDayNumber],
+        "FWWeekDayNameShort", [FWWeekDayNameShort],
+        "FWStartOfWeek", [FWStartOfWeek],
+        "FWEndOfWeek", [FWEndOfWeek],
+        "FWIsWorkingDay", [FWIsWorkingDay],
+        "FWDayType", [FWDayType],
+        "FWStartOfMonth", [FWStartOfMonth],
+        "FWEndOfMonth", [FWEndOfMonth],
+        "FWDayOfMonth", [FWDayOfMonth],
+        "FWStartOfQuarter", [FWStartOfQuarter],
+        "FWEndOfQuarter", [FWEndOfQuarter],
+        "FWDayOfQuarter", [FWDayOfQuarter],
+        "FWWeekIndex", [FWWeekIndex],
+        "FWQuarterLabel", [FWQuarterLabel],
+        "FWWeekLabel", [FWWeekLabel],
+        "FWWeekDateRange", [FWWeekDateRange],
+        "FWPeriodLabel", [FWPeriodLabel],
+        "FWMonthLabel", [FWMonthLabel],
+        "FWYearMonthLabel", [FWYearMonthLabel],
+        "FWWeekOffset", [FWWeekOffset],
+        "FWMonthOffset", [FWMonthOffset],
+        "FWQuarterOffset", [FWQuarterOffset],
+        "FWMonthDays", [FWMonthDays],
+        "FWQuarterDays", [FWQuarterDays],
+        "FWYearDays", [FWYearDays],
+        "FWDatePreviousMonth", [FWDatePreviousMonth],
+        "FWDatePreviousQuarter", [FWDatePreviousQuarter],
+        "WeeklyFiscalSystem", [WeeklyFiscalSystem]
+    )
+VAR SpacedNames =
+    SELECTCOLUMNS (
+        _Table,
+        -- Calendar
+        "Date", [Date],
+        "Year", [Year],
+        "Month", [Month],
+        "Day", [Day],
+        "Quarter", [Quarter],
+        "Date Key", [DateKey],
+        "Date Serial Number", [DateSerialNumber],
+        "Month Name", [MonthName],
+        "Month Short", [MonthShort],
+        "Day Name", [DayName],
+        "Day Short", [DayShort],
+        "Day of Year", [DayOfYear],
+        "Month Year", [MonthYear],
+        "Month Year Key", [MonthYearKey],
+        "Year Quarter Key", [YearQuarterKey],
+        "Quarter Year", [QuarterYear],
+        "Calendar Month Index", [CalendarMonthIndex],
+        "Calendar Quarter Index", [CalendarQuarterIndex],
+        "Day of Week", [DayOfWeek],
+        "Is Weekend", [IsWeekend],
+        "Is Business Day", [IsBusinessDay],
+        "Month Start Date", [MonthStartDate],
+        "Month End Date", [MonthEndDate],
+        "Quarter Start Date", [QuarterStartDate],
+        "Quarter End Date", [QuarterEndDate],
+        "Is Month Start", [IsMonthStart],
+        "Is Month End", [IsMonthEnd],
+        "Is Quarter Start", [IsQuarterStart],
+        "Is Quarter End", [IsQuarterEnd],
+        "Is Year Start", [IsYearStart],
+        "Is Year End", [IsYearEnd],
+        "Week of Month", [WeekOfMonth],
+        "Calendar Week Start Date", [CalendarWeekStartDate],
+        "Calendar Week End Date", [CalendarWeekEndDate],
+        "Calendar Week Number", [CalendarWeekNumber],
+        "Calendar Week Index", [CalendarWeekIndex],
+        "Calendar Week Date Range", [CalendarWeekDateRange],
+        "Calendar Week Offset", [CalendarWeekOffset],
+        "Next Business Day", [NextBusinessDay],
+        "Previous Business Day", [PreviousBusinessDay],
+        "Is Today", [IsToday],
+        "Is Current Year", [IsCurrentYear],
+        "Is Current Month", [IsCurrentMonth],
+        "Is Current Quarter", [IsCurrentQuarter],
+        "Current Day Offset", [CurrentDayOffset],
+        "Year Offset", [YearOffset],
+        "Calendar Month Offset", [CalendarMonthOffset],
+        "Calendar Quarter Offset", [CalendarQuarterOffset],
+        "Year Start Date", [YearStartDate],
+        "Year End Date", [YearEndDate],
+        "Month Days", [MonthDays],
+        "Quarter Days", [QuarterDays],
+        "Year Days", [YearDays],
+        "Day of Quarter", [DayOfQuarter],
+        "Date Previous Week", [DatePreviousWeek],
+        "Date Previous Month", [DatePreviousMonth],
+        "Date Previous Quarter", [DatePreviousQuarter],
+        "Date Previous Year", [DatePreviousYear],
+        -- ISO weeks
+        "ISO Week Number", [ISOWeekNumber],
+        "ISO Year", [ISOYear],
+        "ISO Week Start Date", [ISOWeekStartDate],
+        "ISO Week End Date", [ISOWeekEndDate],
+        "ISO Year Week Index", [ISOYearWeekIndex],
+        "ISO Week Offset", [ISOWeekOffset],
+        "ISO Week Date Range", [ISOWeekDateRange],
+        -- Monthly fiscal
+        "Fiscal Year Start Year", [FiscalYearStartYear],
+        "Fiscal Month Number", [FiscalMonthNumber],
+        "Fiscal Quarter Number", [FiscalQuarterNumber],
+        "Fiscal Year", [FiscalYear],
+        "Fiscal Year Range", [FiscalYearRange],
+        "Fiscal Year Label", [FiscalYearLabel],
+        "Fiscal Quarter Label", [FiscalQuarterLabel],
+        "Fiscal Month Name", [FiscalMonthName],
+        "Fiscal Month Short", [FiscalMonthShort],
+        "Fiscal Month Index", [FiscalMonthIndex],
+        "Fiscal Quarter Index", [FiscalQuarterIndex],
+        "Fiscal Year Start Date", [FiscalYearStartDate],
+        "Fiscal Year End Date", [FiscalYearEndDate],
+        "Fiscal Quarter Start Date", [FiscalQuarterStartDate],
+        "Fiscal Quarter End Date", [FiscalQuarterEndDate],
+        "Is Fiscal Year Start", [IsFiscalYearStart],
+        "Is Fiscal Year End", [IsFiscalYearEnd],
+        "Is Fiscal Quarter Start", [IsFiscalQuarterStart],
+        "Is Fiscal Quarter End", [IsFiscalQuarterEnd],
+        "Fiscal Month Offset", [FiscalMonthOffset],
+        "Fiscal Quarter Offset", [FiscalQuarterOffset],
+        "Fiscal Quarter Days", [FiscalQuarterDays],
+        "Fiscal Year Days", [FiscalYearDays],
+        "Fiscal Day of Quarter", [FiscalDayOfQuarter],
+        "Fiscal Day of Year", [FiscalDayOfYear],
+        "Fiscal Year Offset", [FiscalYearOffset],
+        -- Weekly fiscal
+        "FW Year Number", [FWYearNumber],
+        "FW Start of Year", [FWStartOfYear],
+        "FW End of Year", [FWEndOfYear],
+        "FW Year Label", [FWYearLabel],
+        "FW Day of Year", [FWDayOfYear],
+        "FW Week Number", [FWWeekNumber],
+        "FW Period Number", [FWPeriodNumber],
+        "FW Quarter Number", [FWQuarterNumber],
+        "FW Week in Quarter Number", [FWWeekInQuarterNumber],
+        "FW Month Number", [FWMonthNumber],
+        "FW Quarter Index", [FWQuarterIndex],
+        "FW Month Index", [FWMonthIndex],
+        "FW Week Day Number", [FWWeekDayNumber],
+        "FW Week Day Name Short", [FWWeekDayNameShort],
+        "FW Start of Week", [FWStartOfWeek],
+        "FW End of Week", [FWEndOfWeek],
+        "FW Is Working Day", [FWIsWorkingDay],
+        "FW Day Type", [FWDayType],
+        "FW Start of Month", [FWStartOfMonth],
+        "FW End of Month", [FWEndOfMonth],
+        "FW Day of Month", [FWDayOfMonth],
+        "FW Start of Quarter", [FWStartOfQuarter],
+        "FW End of Quarter", [FWEndOfQuarter],
+        "FW Day of Quarter", [FWDayOfQuarter],
+        "FW Week Index", [FWWeekIndex],
+        "FW Quarter Label", [FWQuarterLabel],
+        "FW Week Label", [FWWeekLabel],
+        "FW Week Date Range", [FWWeekDateRange],
+        "FW Period Label", [FWPeriodLabel],
+        "FW Month Label", [FWMonthLabel],
+        "FW Year Month Label", [FWYearMonthLabel],
+        "FW Week Offset", [FWWeekOffset],
+        "FW Month Offset", [FWMonthOffset],
+        "FW Quarter Offset", [FWQuarterOffset],
+        "FW Month Days", [FWMonthDays],
+        "FW Quarter Days", [FWQuarterDays],
+        "FW Year Days", [FWYearDays],
+        "FW Date Previous Month", [FWDatePreviousMonth],
+        "FW Date Previous Quarter", [FWDatePreviousQuarter],
+        "Weekly Fiscal System", [WeeklyFiscalSystem]
+    )
+RETURN
+    SpacedNames                             -- or PascalCaseNames

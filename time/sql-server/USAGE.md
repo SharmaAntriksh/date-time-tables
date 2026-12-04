@@ -110,7 +110,7 @@ The persisted table gets a clustered primary key named `PK_<table>_TimeKey` on `
 
 ## Column Reference
 
-Columns are returned in the order listed below (the Power Query version uses the same order).
+Columns are returned in the order listed below (the Power Query and DAX versions use the same order).
 
 ### Core Columns (10-11)
 

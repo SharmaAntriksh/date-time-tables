@@ -1,0 +1,290 @@
+/*
+    TimeTable - time dimension as a DAX calculated table, one row per second
+    (86,400 rows) or per minute (1,440 rows).
+
+    Same columns, in the same order and with the same values, as usp_TimeTable
+    and time.pq (see time/sql-server/USAGE.md for what each column means).
+
+    Use: in Power BI Desktop, Modeling > New table, paste this whole file. Then
+    set the Time column's data type to Time (it is a date/time on 1899-12-30).
+
+    The last line picks the grain and the column names, since a calculated
+    table's columns are fixed:
+      SecondSpaced      86,400 rows, names like "Hour 24" (default)
+      SecondPascalCase  86,400 rows, names like "Hour24"
+      MinuteSpaced      1,440 rows, no Second column, TimeKey as HHMM
+      MinutePascalCase  1,440 rows, no Second column, TimeKey as HHMM
+    To leave out columns, delete their lines from the list you return.
+
+    Sort the label columns by their keys in the model, e.g. Period of Day Name
+    by Period of Day Name Sort, Bin 15m Label by Bin 15m Key.
+*/
+-- One row per second of the day; the minute variants keep second 0 of each minute.
+VAR _Table =
+    GENERATE (
+        GENERATESERIES ( 0, 86399, 1 ),
+        VAR t = [Value]                                         -- second of the day
+        VAR h = INT ( t / 3600 )
+        VAR mi = INT ( MOD ( t, 3600 ) / 60 )
+        VAR s = MOD ( t, 60 )
+        VAR minuteOfDay = h * 60 + mi
+        VAR h12 = IF ( MOD ( h, 12 ) = 0, 12, MOD ( h, 12 ) )
+        VAR ampm = IF ( h < 12, "AM", "PM" )
+        VAR timeText = FORMAT ( h, "00" ) & ":" & FORMAT ( mi, "00" )
+        -- Bin keys, and the first and last minute of each bin for the labels.
+        -- 15m/30m labels are half-open ("13:30-13:45", the last ends at
+        -- "24:00"); 1h/6h/12h labels are inclusive ("13:00-13:59").
+        VAR k15 = INT ( minuteOfDay / 15 )
+        VAR k30 = INT ( minuteOfDay / 30 )
+        VAR k1h = INT ( minuteOfDay / 60 )
+        VAR k6h = INT ( minuteOfDay / 360 )
+        VAR k12h = INT ( minuteOfDay / 720 )
+        VAR b15a = k15 * 15
+        VAR b15b = b15a + 15
+        VAR b30a = k30 * 30
+        VAR b30b = b30a + 30
+        VAR b1ha = k1h * 60
+        VAR b1hb = b1ha + 59
+        VAR b6ha = k6h * 360
+        VAR b6hb = b6ha + 359
+        VAR b12ha = k12h * 720
+        VAR b12hb = b12ha + 719
+        VAR periodSort =
+            SWITCH ( TRUE (), h <= 4, 1, h <= 8, 2, h <= 12, 3, h <= 16, 4, h <= 20, 5, 6 )
+        RETURN
+            ROW (
+                "Time", TIME ( h, mi, s ),
+                "Hour24", h,
+                "Hour12", h12,
+                "Minute", mi,
+                "Second", s,
+                "AmPm", ampm,
+                "Hour12Text", h12 & " " & ampm,
+                "TimeKey", h * 10000 + mi * 100 + s,                 -- HHMMSS
+                "@TimeKeyMinute", h * 100 + mi,                       -- HHMM, for the minute grain
+                "TimeText", timeText,
+                "TimeSeconds", t,
+                "TimeOfDay", timeText & ":" & FORMAT ( s, "00" ),
+                "Bin15mKey", k15,
+                "Bin30mKey", k30,
+                "Bin1hKey", k1h,
+                "Bin6hKey", k6h,
+                "Bin12hKey", k12h,
+                "Bin15mLabel",
+                    FORMAT ( INT ( b15a / 60 ), "00" ) & ":" & FORMAT ( MOD ( b15a, 60 ), "00" ) & "-"
+                        & FORMAT ( INT ( b15b / 60 ), "00" ) & ":" & FORMAT ( MOD ( b15b, 60 ), "00" ),
+                "Bin30mLabel",
+                    FORMAT ( INT ( b30a / 60 ), "00" ) & ":" & FORMAT ( MOD ( b30a, 60 ), "00" ) & "-"
+                        & FORMAT ( INT ( b30b / 60 ), "00" ) & ":" & FORMAT ( MOD ( b30b, 60 ), "00" ),
+                "Bin1hLabel",
+                    FORMAT ( INT ( b1ha / 60 ), "00" ) & ":" & FORMAT ( MOD ( b1ha, 60 ), "00" ) & "-"
+                        & FORMAT ( INT ( b1hb / 60 ), "00" ) & ":" & FORMAT ( MOD ( b1hb, 60 ), "00" ),
+                "Bin6hLabel",
+                    FORMAT ( INT ( b6ha / 60 ), "00" ) & ":" & FORMAT ( MOD ( b6ha, 60 ), "00" ) & "-"
+                        & FORMAT ( INT ( b6hb / 60 ), "00" ) & ":" & FORMAT ( MOD ( b6hb, 60 ), "00" ),
+                "Bin12hLabel",
+                    FORMAT ( INT ( b12ha / 60 ), "00" ) & ":" & FORMAT ( MOD ( b12ha, 60 ), "00" ) & "-"
+                        & FORMAT ( INT ( b12hb / 60 ), "00" ) & ":" & FORMAT ( MOD ( b12hb, 60 ), "00" ),
+                "Bin12hName", IF ( h < 12, "Before Noon", "After Noon" ),
+                -- Periods: 0-4 Midnight, 5-8 Early Morning, 9-12 Morning,
+                -- 13-16 Afternoon, 17-20 Evening, 21-23 Night
+                "PeriodOfDayName",
+                    PATHITEM ( "Midnight|Early Morning|Morning|Afternoon|Evening|Night", periodSort ),
+                "PeriodOfDayNameSort", periodSort,
+                "TwelveHourPeriodName", IF ( h < 12, "Before Noon", "After Noon" ),
+                "TwelveHourBin", IF ( h < 12, "0-11", "12-23" ),
+                "TwelveHourBinSort", IF ( h < 12, 1, 2 ),
+                "SixHourPeriodName", PATHITEM ( "Down Time|Login|Meetings|Logout", k6h + 1 ),
+                "SixHourBin", PATHITEM ( "0-5|6-11|12-17|18-23", k6h + 1 ),
+                "SixHourBinSort", k6h + 1,
+                "ThirtyMinutePeriodName", "Description",             -- placeholder, as in usp_TimeTable
+                "ThirtyMinuteBin", IF ( mi < 30, "0-29", "30-59" ),
+                "ThirtyMinuteBinSort", IF ( mi < 30, 1, 2 ),
+                "FifteenMinutePeriodName", "Description",            -- placeholder, as in usp_TimeTable
+                "FifteenMinuteBin", PATHITEM ( "0-14|15-29|30-44|45-59", INT ( mi / 15 ) + 1 ),
+                "FifteenMinuteBinSort", INT ( mi / 15 ) + 1
+            )
+    )
+VAR _MinuteRows = FILTER ( _Table, [Second] = 0 )
+
+-- Final columns, in the same order as usp_TimeTable.
+VAR SecondPascalCase =
+    SELECTCOLUMNS (
+        _Table,
+        -- Core
+        "Time", [Time],
+        "Hour24", [Hour24],
+        "Hour12", [Hour12],
+        "Minute", [Minute],
+        "Second", [Second],
+        "AmPm", [AmPm],
+        "Hour12Text", [Hour12Text],
+        "TimeKey", [TimeKey],
+        -- Text and seconds
+        "TimeText", [TimeText],
+        "TimeSeconds", [TimeSeconds],
+        "TimeOfDay", [TimeOfDay],
+        -- Bin keys
+        "Bin15mKey", [Bin15mKey],
+        "Bin30mKey", [Bin30mKey],
+        "Bin1hKey", [Bin1hKey],
+        "Bin6hKey", [Bin6hKey],
+        "Bin12hKey", [Bin12hKey],
+        -- Bin labels
+        "Bin15mLabel", [Bin15mLabel],
+        "Bin30mLabel", [Bin30mLabel],
+        "Bin1hLabel", [Bin1hLabel],
+        "Bin6hLabel", [Bin6hLabel],
+        "Bin12hLabel", [Bin12hLabel],
+        "Bin12hName", [Bin12hName],
+        -- Periods
+        "PeriodOfDayName", [PeriodOfDayName],
+        "PeriodOfDayNameSort", [PeriodOfDayNameSort],
+        "TwelveHourPeriodName", [TwelveHourPeriodName],
+        "TwelveHourBin", [TwelveHourBin],
+        "TwelveHourBinSort", [TwelveHourBinSort],
+        "SixHourPeriodName", [SixHourPeriodName],
+        "SixHourBin", [SixHourBin],
+        "SixHourBinSort", [SixHourBinSort],
+        "ThirtyMinutePeriodName", [ThirtyMinutePeriodName],
+        "ThirtyMinuteBin", [ThirtyMinuteBin],
+        "ThirtyMinuteBinSort", [ThirtyMinuteBinSort],
+        "FifteenMinutePeriodName", [FifteenMinutePeriodName],
+        "FifteenMinuteBin", [FifteenMinuteBin],
+        "FifteenMinuteBinSort", [FifteenMinuteBinSort]
+    )
+VAR SecondSpaced =
+    SELECTCOLUMNS (
+        _Table,
+        -- Core
+        "Time", [Time],
+        "Hour 24", [Hour24],
+        "Hour 12", [Hour12],
+        "Minute", [Minute],
+        "Second", [Second],
+        "AM PM", [AmPm],
+        "Hour 12 Text", [Hour12Text],
+        "Time Key", [TimeKey],
+        -- Text and seconds
+        "Time Text", [TimeText],
+        "Time Seconds", [TimeSeconds],
+        "Time of Day", [TimeOfDay],
+        -- Bin keys
+        "Bin 15m Key", [Bin15mKey],
+        "Bin 30m Key", [Bin30mKey],
+        "Bin 1h Key", [Bin1hKey],
+        "Bin 6h Key", [Bin6hKey],
+        "Bin 12h Key", [Bin12hKey],
+        -- Bin labels
+        "Bin 15m Label", [Bin15mLabel],
+        "Bin 30m Label", [Bin30mLabel],
+        "Bin 1h Label", [Bin1hLabel],
+        "Bin 6h Label", [Bin6hLabel],
+        "Bin 12h Label", [Bin12hLabel],
+        "Bin 12h Name", [Bin12hName],
+        -- Periods
+        "Period of Day Name", [PeriodOfDayName],
+        "Period of Day Name Sort", [PeriodOfDayNameSort],
+        "12 Hour Period Name", [TwelveHourPeriodName],
+        "12 Hour Bin", [TwelveHourBin],
+        "12 Hour Bin Sort", [TwelveHourBinSort],
+        "6 Hour Period Name", [SixHourPeriodName],
+        "6 Hour Bin", [SixHourBin],
+        "6 Hour Bin Sort", [SixHourBinSort],
+        "30 Minute Period Name", [ThirtyMinutePeriodName],
+        "30 Minute Bin", [ThirtyMinuteBin],
+        "30 Minute Bin Sort", [ThirtyMinuteBinSort],
+        "15 Minute Period Name", [FifteenMinutePeriodName],
+        "15 Minute Bin", [FifteenMinuteBin],
+        "15 Minute Bin Sort", [FifteenMinuteBinSort]
+    )
+VAR MinutePascalCase =
+    SELECTCOLUMNS (
+        _MinuteRows,
+        -- Core
+        "Time", [Time],
+        "Hour24", [Hour24],
+        "Hour12", [Hour12],
+        "Minute", [Minute],
+        "AmPm", [AmPm],
+        "Hour12Text", [Hour12Text],
+        "TimeKey", [@TimeKeyMinute],
+        -- Text and seconds
+        "TimeText", [TimeText],
+        "TimeSeconds", [TimeSeconds],
+        "TimeOfDay", [TimeOfDay],
+        -- Bin keys
+        "Bin15mKey", [Bin15mKey],
+        "Bin30mKey", [Bin30mKey],
+        "Bin1hKey", [Bin1hKey],
+        "Bin6hKey", [Bin6hKey],
+        "Bin12hKey", [Bin12hKey],
+        -- Bin labels
+        "Bin15mLabel", [Bin15mLabel],
+        "Bin30mLabel", [Bin30mLabel],
+        "Bin1hLabel", [Bin1hLabel],
+        "Bin6hLabel", [Bin6hLabel],
+        "Bin12hLabel", [Bin12hLabel],
+        "Bin12hName", [Bin12hName],
+        -- Periods
+        "PeriodOfDayName", [PeriodOfDayName],
+        "PeriodOfDayNameSort", [PeriodOfDayNameSort],
+        "TwelveHourPeriodName", [TwelveHourPeriodName],
+        "TwelveHourBin", [TwelveHourBin],
+        "TwelveHourBinSort", [TwelveHourBinSort],
+        "SixHourPeriodName", [SixHourPeriodName],
+        "SixHourBin", [SixHourBin],
+        "SixHourBinSort", [SixHourBinSort],
+        "ThirtyMinutePeriodName", [ThirtyMinutePeriodName],
+        "ThirtyMinuteBin", [ThirtyMinuteBin],
+        "ThirtyMinuteBinSort", [ThirtyMinuteBinSort],
+        "FifteenMinutePeriodName", [FifteenMinutePeriodName],
+        "FifteenMinuteBin", [FifteenMinuteBin],
+        "FifteenMinuteBinSort", [FifteenMinuteBinSort]
+    )
+VAR MinuteSpaced =
+    SELECTCOLUMNS (
+        _MinuteRows,
+        -- Core
+        "Time", [Time],
+        "Hour 24", [Hour24],
+        "Hour 12", [Hour12],
+        "Minute", [Minute],
+        "AM PM", [AmPm],
+        "Hour 12 Text", [Hour12Text],
+        "Time Key", [@TimeKeyMinute],
+        -- Text and seconds
+        "Time Text", [TimeText],
+        "Time Seconds", [TimeSeconds],
+        "Time of Day", [TimeOfDay],
+        -- Bin keys
+        "Bin 15m Key", [Bin15mKey],
+        "Bin 30m Key", [Bin30mKey],
+        "Bin 1h Key", [Bin1hKey],
+        "Bin 6h Key", [Bin6hKey],
+        "Bin 12h Key", [Bin12hKey],
+        -- Bin labels
+        "Bin 15m Label", [Bin15mLabel],
+        "Bin 30m Label", [Bin30mLabel],
+        "Bin 1h Label", [Bin1hLabel],
+        "Bin 6h Label", [Bin6hLabel],
+        "Bin 12h Label", [Bin12hLabel],
+        "Bin 12h Name", [Bin12hName],
+        -- Periods
+        "Period of Day Name", [PeriodOfDayName],
+        "Period of Day Name Sort", [PeriodOfDayNameSort],
+        "12 Hour Period Name", [TwelveHourPeriodName],
+        "12 Hour Bin", [TwelveHourBin],
+        "12 Hour Bin Sort", [TwelveHourBinSort],
+        "6 Hour Period Name", [SixHourPeriodName],
+        "6 Hour Bin", [SixHourBin],
+        "6 Hour Bin Sort", [SixHourBinSort],
+        "30 Minute Period Name", [ThirtyMinutePeriodName],
+        "30 Minute Bin", [ThirtyMinuteBin],
+        "30 Minute Bin Sort", [ThirtyMinuteBinSort],
+        "15 Minute Period Name", [FifteenMinutePeriodName],
+        "15 Minute Bin", [FifteenMinuteBin],
+        "15 Minute Bin Sort", [FifteenMinuteBinSort]
+    )
+RETURN
+    SecondSpaced                            -- or SecondPascalCase, MinuteSpaced, MinutePascalCase
