@@ -147,6 +147,25 @@ def set_return(dax: str, var: str) -> str:
     return dax
 
 
+# Leading whitespace and comments (/* */, --, //), then DEFINE or EVALUATE.
+_QUERY_START = re.compile(r"(?:\s+|/\*.*?\*/|--[^\n]*|//[^\n]*)*(DEFINE|EVALUATE)\b", re.S | re.I)
+
+
+def is_query(text: str) -> bool:
+    """True for a full query (DEFINE ... / EVALUATE ...), False for a bare table expression."""
+    return _QUERY_START.match(text) is not None
+
+
+def define_block(text: str) -> str:
+    """The DEFINE ... part of a query file: from the DEFINE that starts a line up to
+    the last EVALUATE that starts a line (comments that mention either are skipped)."""
+    start = re.search(r"(?m)^DEFINE\b", text)
+    ends = list(re.finditer(r"(?m)^EVALUATE\b", text))
+    if start is None or not ends or ends[-1].start() < start.start():
+        raise ValueError("no DEFINE ... EVALUATE block starting at the beginning of a line")
+    return text[start.start():ends[-1].start()]
+
+
 class Runner:
     """Runs queries against the engine find_connection() picked; output goes under work_dir."""
 
@@ -160,13 +179,14 @@ class Runner:
         self._counter = itertools.count()
 
     def run(self, queries: dict, timeout: int = 1800) -> dict:
-        """Evaluate {name: table expression}; returns {name: DataFrame of strings | error text}."""
+        """Evaluate {name: table expression or full DEFINE ... EVALUATE query};
+        returns {name: DataFrame of strings | error text}."""
         out = self.work / f"run-{next(self._counter)}"
         out.mkdir()
         files = []
         for name, expr in queries.items():
             f = out / f"{name}.dax"
-            f.write_text("EVALUATE\n" + expr, encoding="utf-8")
+            f.write_text(expr if is_query(expr) else "EVALUATE\n" + expr, encoding="utf-8")
             files.append(str(f))
         p = subprocess.run([str(self.exe), str(self.bin), self.conn, str(out), *files],
                            capture_output=True, text=True, timeout=timeout)

@@ -171,7 +171,7 @@ VAR _Table =
         VAR fwYear =
             IF (
                 ISBLANK ( fwYear0 ) || d >= fwNext,
-                ERROR ( "Weekly fiscal columns cover fiscal years 101-9997 only. Narrow the date range or delete those columns." ),
+                ERROR ( "Weekly fiscal columns cover fiscal years 101-9997 only. Narrow the date range or leave those columns out." ),
                 fwYear0
             )
         VAR fwStart = MAXX ( FILTER ( _FWYears, [Value] = fwYear ), [@Start] )

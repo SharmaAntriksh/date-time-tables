@@ -2,7 +2,9 @@
 
 `DateTable.dax` builds the date dimension as a DAX calculated table, with no Power Query step. It returns the same 131 columns, in the same order and with the same values, as `usp_DateTable` with every column group on (calendar, ISO weeks, monthly fiscal, weekly fiscal).
 
-`date/tests/test_dax.py` checks every value against the Python generator (and, through it, `usp_DateTable`) across the same configurations as the Power Query tests, plus dates before 1900. It needs Power BI Desktop running on Windows (see [Tests](#tests)) and is skipped elsewhere, including CI.
+`DateTable.udf.dax` packages the same logic as DAX user-defined functions (UDFs) that take the settings as parameters: see [User-defined functions](#user-defined-functions).
+
+`date/tests/test_dax.py` checks every value of both against the Python generator (and, through it, `usp_DateTable`) across the same configurations as the Power Query tests, plus dates before 1900. It needs Power BI Desktop running on Windows (see [Tests](#tests)) and is skipped elsewhere, including CI.
 
 ## Setup
 
@@ -52,6 +54,31 @@ VAR StartDate = DATE ( 1900, 1, 1 ) - 31     -- 1899-12-01
 The table itself handles such dates, from 0100-01-01, the earliest date DAX supports (it silently turns earlier ones into 0100-01-01). `EndDate` can be at most 9998-12-31: later dates overflow columns such as `NextBusinessDay`, as in `usp_DateTable`.
 
 Weekly fiscal columns cover fiscal years 101-9997 (3-9997 in the other implementations, which have earlier dates to work with). A date range past them raises an error unless you delete those columns, and an `AsOfDate` past them leaves `FWMonthOffset` and `FWQuarterOffset` blank, as in `usp_DateTable`.
+
+## User-defined functions
+
+`DateTable.udf.dax` defines the same table as functions, so the settings become parameters and the model keeps one copy of the logic for any number of date tables. It needs a Power BI version with DAX user-defined functions (a preview feature at first: turn it on under **File > Options and settings > Options > Preview features** if your version lists it).
+
+| Function | Returns |
+|---|---|
+| `DateTable.PascalCase ( StartDate, EndDate, AsOfDate, FiscalStartMonth, FirstDayOfWeek, WeeklyType, QuarterWeekType, TypeStartFiscalYear )` | The table with PascalCase names (`DayOfWeek`) |
+| `DateTable.Spaced ( ... same parameters ... )` | The table with spaced names (`Day of Week`) |
+| `DateTable.MonthStart ( K )`, `DateTable.FWYearStart ( ... )`, `DateTable.WeekRange ( ... )` | Helpers the two above use |
+
+The parameters mean the same as the [settings](#settings) and have no defaults. Every column group is included; to keep fewer columns, wrap the call in `SELECTCOLUMNS`.
+
+1. Open **DAX query view**, paste the whole file and run it: the `EVALUATE` at the end previews a table.
+2. Click **Update model with changes** to save the functions in the model.
+3. **Modeling > New table**:
+   ```dax
+   Date =
+   DateTable.Spaced ( DATE ( 2020, 1, 1 ), DATE ( 2030, 12, 31 ), TODAY (), 7, 0, "Last", "445", 0 )
+   ```
+4. **Table tools > Mark as date table**, on the `Date` column.
+
+The range limits under [Dates before 1900](#dates-before-1900) apply to the functions too, with one difference: a function always computes its weekly fiscal columns, even when `SELECTCOLUMNS` around the call drops them. So every date must lie in weekly fiscal years 101-9997 (roughly 0101-01-01 to 9997-12-31, depending on the settings); a date past that raises an error even if you select only calendar columns.
+
+`DateTable.udf.dax` is generated from `DateTable.dax` by `tools/dax_udf/build_udf.py`: make changes in `DateTable.dax` and rerun the script (`python tools/dax_udf/build_udf.py`). `date/tests/test_dax_udf_sync.py` fails, also in CI, when the two disagree.
 
 ## Columns
 

@@ -22,18 +22,19 @@ date-time-tables/
 │   ├── power-query/
 │   │   ├── functions/       # Modular building blocks + orchestrator
 │   │   └── fn_DateTable.pq  # Standalone (all logic in one file)
-│   ├── dax/                 # DAX calculated table (DateTable.dax)
+│   ├── dax/                 # DAX calculated table and user-defined functions
 │   └── tests/               # Python generator, SQL vs Python parity, Power Query and DAX vs Python (pytest)
 ├── time/
 │   ├── python/              # Standalone Python generator
 │   ├── sql-server/          # T-SQL stored procedure
 │   │   └── tests/           # T-SQL regression tests
 │   ├── power-query/         # Power Query function
-│   ├── dax/                 # DAX calculated table (TimeTable.dax)
+│   ├── dax/                 # DAX calculated table and user-defined functions
 │   └── tests/               # Python generator, Python, Power Query and DAX vs SQL Server (pytest)
 └── tools/
     ├── pq_runner/           # Runs Power Query (M) via Power BI Desktop's engine, for the Power Query tests
-    └── dax_runner/          # Runs read-only DAX queries against Power BI Desktop's engine, for the DAX tests
+    ├── dax_runner/          # Runs read-only DAX queries against Power BI Desktop's engine, for the DAX tests
+    └── dax_udf/             # Generates the DAX user-defined-function files from the calculated-table files
 ```
 
 The Power Query tests need Windows with Power BI Desktop installed (set `PBI_DESKTOP_BIN` if it is not in the default folder) and skip elsewhere, including CI. The DAX tests also need Power BI Desktop running with a report that has at least one table (they only query it; nothing in it changes).
@@ -89,7 +90,16 @@ Import `fn_DateTable.pq` (standalone) or the modular functions in `functions/` (
 
 ### DAX
 
-In Power BI Desktop, **Modeling > New table**, and paste `date/dax/DateTable.dax` or `time/dax/TimeTable.dax`. Settings are the `VAR`s at the top of the date table; the last line picks the column names (and, for the time table, the grain). See their `USAGE.md` files.
+In Power BI Desktop, **Modeling > New table**, and paste `date/dax/DateTable.dax` or `time/dax/TimeTable.dax`. Settings are the `VAR`s at the top of the date table; the last line picks the column names (and, for the time table, the grain).
+
+Or, with DAX user-defined functions, run `DateTable.udf.dax` / `TimeTable.udf.dax` in DAX query view, save the functions to the model, and create tables from them:
+
+```dax
+Date = DateTable.Spaced ( DATE ( 2020, 1, 1 ), DATE ( 2030, 12, 31 ), TODAY (), 7, 0, "Last", "445", 0 )
+Time = TimeTable.MinuteSpaced ( )
+```
+
+See their `USAGE.md` files.
 
 ## Parameters
 

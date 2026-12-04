@@ -1,0 +1,297 @@
+/*
+    TimeTable.udf.dax - Time dimension as DAX user-defined functions (UDFs).
+
+    Same columns and values as TimeTable.dax and usp_TimeTable (labels
+    included), one function per grain and naming style:
+
+        TimeTable.SecondSpaced ( )       86,400 rows, names like "Hour 24"
+        TimeTable.SecondPascalCase ( )   86,400 rows, names like "Hour24"
+        TimeTable.MinuteSpaced ( )       1,440 rows, no Second column, TimeKey as HHMM
+        TimeTable.MinutePascalCase ( )   1,440 rows, no Second column, TimeKey as HHMM
+
+    HOW TO USE (Power BI Desktop with DAX user-defined functions available)
+        1. DAX query view: paste this whole file and run it. The EVALUATE at
+           the end previews a table.
+        2. Click "Update model with changes" to save the functions to the model.
+        3. Modeling > New table, e.g.  Time = TimeTable.MinuteSpaced ( )
+           and set the Time column's data type to Time (DAX returns it as a
+           date/time on 1899-12-30).
+
+    To leave columns out, wrap the call in SELECTCOLUMNS with the columns you
+    want.
+
+    Generated from TimeTable.dax by tools/dax_udf/build_udf.py: edit that file
+    and rerun the script rather than editing this one.
+*/
+DEFINE
+    /// "HH:MM" for a minute of the day, 0-1440 (1440 is "24:00").
+    FUNCTION TimeTable.HHMM = ( MinuteOfDay : INT64 ) =>
+        FORMAT ( INT ( MinuteOfDay / 60 ), "00" ) & ":" & FORMAT ( MOD ( MinuteOfDay, 60 ), "00" )
+
+    /// Every second of the day with every column under its PascalCase name,
+    /// plus @TimeKeyMinute (HHMM) for the minute grain.
+    FUNCTION TimeTable.AllSeconds = ( ) =>
+        GENERATE (
+            GENERATESERIES ( 0, 86399, 1 ),
+            VAR t = [Value]                                         -- second of the day
+            VAR h = INT ( t / 3600 )
+            VAR mi = INT ( MOD ( t, 3600 ) / 60 )
+            VAR s = MOD ( t, 60 )
+            VAR minuteOfDay = h * 60 + mi
+            VAR h12 = IF ( MOD ( h, 12 ) = 0, 12, MOD ( h, 12 ) )
+            VAR ampm = IF ( h < 12, "AM", "PM" )
+            VAR timeText = TimeTable.HHMM ( minuteOfDay )
+            -- Bin keys, and the first and last minute of each bin for the labels.
+            -- 15m/30m labels are half-open ("13:30-13:45", the last ends at
+            -- "24:00"); 1h/6h/12h labels are inclusive ("13:00-13:59").
+            VAR k15 = INT ( minuteOfDay / 15 )
+            VAR k30 = INT ( minuteOfDay / 30 )
+            VAR k1h = INT ( minuteOfDay / 60 )
+            VAR k6h = INT ( minuteOfDay / 360 )
+            VAR k12h = INT ( minuteOfDay / 720 )
+            VAR b15a = k15 * 15
+            VAR b15b = b15a + 15
+            VAR b30a = k30 * 30
+            VAR b30b = b30a + 30
+            VAR b1ha = k1h * 60
+            VAR b1hb = b1ha + 59
+            VAR b6ha = k6h * 360
+            VAR b6hb = b6ha + 359
+            VAR b12ha = k12h * 720
+            VAR b12hb = b12ha + 719
+            VAR periodSort =
+                SWITCH ( TRUE (), h <= 4, 1, h <= 8, 2, h <= 12, 3, h <= 16, 4, h <= 20, 5, 6 )
+            RETURN
+                ROW (
+                    "Time", TIME ( h, mi, s ),
+                    "Hour24", h,
+                    "Hour12", h12,
+                    "Minute", mi,
+                    "Second", s,
+                    "AmPm", ampm,
+                    "Hour12Text", h12 & " " & ampm,
+                    "TimeKey", h * 10000 + mi * 100 + s,                 -- HHMMSS
+                    "@TimeKeyMinute", h * 100 + mi,                       -- HHMM, for the minute grain
+                    "TimeText", timeText,
+                    "TimeSeconds", t,
+                    "TimeOfDay", timeText & ":" & FORMAT ( s, "00" ),
+                    "Bin15mKey", k15,
+                    "Bin30mKey", k30,
+                    "Bin1hKey", k1h,
+                    "Bin6hKey", k6h,
+                    "Bin12hKey", k12h,
+                    "Bin15mLabel", TimeTable.HHMM ( b15a ) & "-" & TimeTable.HHMM ( b15b ),
+                    "Bin30mLabel", TimeTable.HHMM ( b30a ) & "-" & TimeTable.HHMM ( b30b ),
+                    "Bin1hLabel", TimeTable.HHMM ( b1ha ) & "-" & TimeTable.HHMM ( b1hb ),
+                    "Bin6hLabel", TimeTable.HHMM ( b6ha ) & "-" & TimeTable.HHMM ( b6hb ),
+                    "Bin12hLabel", TimeTable.HHMM ( b12ha ) & "-" & TimeTable.HHMM ( b12hb ),
+                    "Bin12hName", IF ( h < 12, "Before Noon", "After Noon" ),
+                    -- Periods: 0-4 Midnight, 5-8 Early Morning, 9-12 Morning,
+                    -- 13-16 Afternoon, 17-20 Evening, 21-23 Night
+                    "PeriodOfDayName",
+                        PATHITEM ( "Midnight|Early Morning|Morning|Afternoon|Evening|Night", periodSort ),
+                    "PeriodOfDayNameSort", periodSort,
+                    "TwelveHourPeriodName", IF ( h < 12, "Before Noon", "After Noon" ),
+                    "TwelveHourBin", IF ( h < 12, "0-11", "12-23" ),
+                    "TwelveHourBinSort", IF ( h < 12, 1, 2 ),
+                    "SixHourPeriodName", PATHITEM ( "Down Time|Login|Meetings|Logout", k6h + 1 ),
+                    "SixHourBin", PATHITEM ( "0-5|6-11|12-17|18-23", k6h + 1 ),
+                    "SixHourBinSort", k6h + 1,
+                    "ThirtyMinutePeriodName", "Description",             -- placeholder, as in usp_TimeTable
+                    "ThirtyMinuteBin", IF ( mi < 30, "0-29", "30-59" ),
+                    "ThirtyMinuteBinSort", IF ( mi < 30, 1, 2 ),
+                    "FifteenMinutePeriodName", "Description",            -- placeholder, as in usp_TimeTable
+                    "FifteenMinuteBin", PATHITEM ( "0-14|15-29|30-44|45-59", INT ( mi / 15 ) + 1 ),
+                    "FifteenMinuteBinSort", INT ( mi / 15 ) + 1
+                )
+        )
+
+    /// One row per second, PascalCase names, in usp_TimeTable's order.
+    FUNCTION TimeTable.SecondPascalCase = ( ) =>
+        SELECTCOLUMNS (
+            TimeTable.AllSeconds ( ),
+            -- Core
+            "Time", [Time],
+            "Hour24", [Hour24],
+            "Hour12", [Hour12],
+            "Minute", [Minute],
+            "Second", [Second],
+            "AmPm", [AmPm],
+            "Hour12Text", [Hour12Text],
+            "TimeKey", [TimeKey],
+            -- Text and seconds
+            "TimeText", [TimeText],
+            "TimeSeconds", [TimeSeconds],
+            "TimeOfDay", [TimeOfDay],
+            -- Bin keys
+            "Bin15mKey", [Bin15mKey],
+            "Bin30mKey", [Bin30mKey],
+            "Bin1hKey", [Bin1hKey],
+            "Bin6hKey", [Bin6hKey],
+            "Bin12hKey", [Bin12hKey],
+            -- Bin labels
+            "Bin15mLabel", [Bin15mLabel],
+            "Bin30mLabel", [Bin30mLabel],
+            "Bin1hLabel", [Bin1hLabel],
+            "Bin6hLabel", [Bin6hLabel],
+            "Bin12hLabel", [Bin12hLabel],
+            "Bin12hName", [Bin12hName],
+            -- Periods
+            "PeriodOfDayName", [PeriodOfDayName],
+            "PeriodOfDayNameSort", [PeriodOfDayNameSort],
+            "TwelveHourPeriodName", [TwelveHourPeriodName],
+            "TwelveHourBin", [TwelveHourBin],
+            "TwelveHourBinSort", [TwelveHourBinSort],
+            "SixHourPeriodName", [SixHourPeriodName],
+            "SixHourBin", [SixHourBin],
+            "SixHourBinSort", [SixHourBinSort],
+            "ThirtyMinutePeriodName", [ThirtyMinutePeriodName],
+            "ThirtyMinuteBin", [ThirtyMinuteBin],
+            "ThirtyMinuteBinSort", [ThirtyMinuteBinSort],
+            "FifteenMinutePeriodName", [FifteenMinutePeriodName],
+            "FifteenMinuteBin", [FifteenMinuteBin],
+            "FifteenMinuteBinSort", [FifteenMinuteBinSort]
+        )
+
+    /// One row per second, spaced names, in usp_TimeTable's order.
+    FUNCTION TimeTable.SecondSpaced = ( ) =>
+        SELECTCOLUMNS (
+            TimeTable.AllSeconds ( ),
+            -- Core
+            "Time", [Time],
+            "Hour 24", [Hour24],
+            "Hour 12", [Hour12],
+            "Minute", [Minute],
+            "Second", [Second],
+            "AM PM", [AmPm],
+            "Hour 12 Text", [Hour12Text],
+            "Time Key", [TimeKey],
+            -- Text and seconds
+            "Time Text", [TimeText],
+            "Time Seconds", [TimeSeconds],
+            "Time of Day", [TimeOfDay],
+            -- Bin keys
+            "Bin 15m Key", [Bin15mKey],
+            "Bin 30m Key", [Bin30mKey],
+            "Bin 1h Key", [Bin1hKey],
+            "Bin 6h Key", [Bin6hKey],
+            "Bin 12h Key", [Bin12hKey],
+            -- Bin labels
+            "Bin 15m Label", [Bin15mLabel],
+            "Bin 30m Label", [Bin30mLabel],
+            "Bin 1h Label", [Bin1hLabel],
+            "Bin 6h Label", [Bin6hLabel],
+            "Bin 12h Label", [Bin12hLabel],
+            "Bin 12h Name", [Bin12hName],
+            -- Periods
+            "Period of Day Name", [PeriodOfDayName],
+            "Period of Day Name Sort", [PeriodOfDayNameSort],
+            "12 Hour Period Name", [TwelveHourPeriodName],
+            "12 Hour Bin", [TwelveHourBin],
+            "12 Hour Bin Sort", [TwelveHourBinSort],
+            "6 Hour Period Name", [SixHourPeriodName],
+            "6 Hour Bin", [SixHourBin],
+            "6 Hour Bin Sort", [SixHourBinSort],
+            "30 Minute Period Name", [ThirtyMinutePeriodName],
+            "30 Minute Bin", [ThirtyMinuteBin],
+            "30 Minute Bin Sort", [ThirtyMinuteBinSort],
+            "15 Minute Period Name", [FifteenMinutePeriodName],
+            "15 Minute Bin", [FifteenMinuteBin],
+            "15 Minute Bin Sort", [FifteenMinuteBinSort]
+        )
+
+    /// One row per minute (no Second column), PascalCase names.
+    FUNCTION TimeTable.MinutePascalCase = ( ) =>
+        SELECTCOLUMNS (
+            FILTER ( TimeTable.AllSeconds ( ), [Second] = 0 ),
+            -- Core
+            "Time", [Time],
+            "Hour24", [Hour24],
+            "Hour12", [Hour12],
+            "Minute", [Minute],
+            "AmPm", [AmPm],
+            "Hour12Text", [Hour12Text],
+            "TimeKey", [@TimeKeyMinute],
+            -- Text and seconds
+            "TimeText", [TimeText],
+            "TimeSeconds", [TimeSeconds],
+            "TimeOfDay", [TimeOfDay],
+            -- Bin keys
+            "Bin15mKey", [Bin15mKey],
+            "Bin30mKey", [Bin30mKey],
+            "Bin1hKey", [Bin1hKey],
+            "Bin6hKey", [Bin6hKey],
+            "Bin12hKey", [Bin12hKey],
+            -- Bin labels
+            "Bin15mLabel", [Bin15mLabel],
+            "Bin30mLabel", [Bin30mLabel],
+            "Bin1hLabel", [Bin1hLabel],
+            "Bin6hLabel", [Bin6hLabel],
+            "Bin12hLabel", [Bin12hLabel],
+            "Bin12hName", [Bin12hName],
+            -- Periods
+            "PeriodOfDayName", [PeriodOfDayName],
+            "PeriodOfDayNameSort", [PeriodOfDayNameSort],
+            "TwelveHourPeriodName", [TwelveHourPeriodName],
+            "TwelveHourBin", [TwelveHourBin],
+            "TwelveHourBinSort", [TwelveHourBinSort],
+            "SixHourPeriodName", [SixHourPeriodName],
+            "SixHourBin", [SixHourBin],
+            "SixHourBinSort", [SixHourBinSort],
+            "ThirtyMinutePeriodName", [ThirtyMinutePeriodName],
+            "ThirtyMinuteBin", [ThirtyMinuteBin],
+            "ThirtyMinuteBinSort", [ThirtyMinuteBinSort],
+            "FifteenMinutePeriodName", [FifteenMinutePeriodName],
+            "FifteenMinuteBin", [FifteenMinuteBin],
+            "FifteenMinuteBinSort", [FifteenMinuteBinSort]
+        )
+
+    /// One row per minute (no Second column), spaced names.
+    FUNCTION TimeTable.MinuteSpaced = ( ) =>
+        SELECTCOLUMNS (
+            FILTER ( TimeTable.AllSeconds ( ), [Second] = 0 ),
+            -- Core
+            "Time", [Time],
+            "Hour 24", [Hour24],
+            "Hour 12", [Hour12],
+            "Minute", [Minute],
+            "AM PM", [AmPm],
+            "Hour 12 Text", [Hour12Text],
+            "Time Key", [@TimeKeyMinute],
+            -- Text and seconds
+            "Time Text", [TimeText],
+            "Time Seconds", [TimeSeconds],
+            "Time of Day", [TimeOfDay],
+            -- Bin keys
+            "Bin 15m Key", [Bin15mKey],
+            "Bin 30m Key", [Bin30mKey],
+            "Bin 1h Key", [Bin1hKey],
+            "Bin 6h Key", [Bin6hKey],
+            "Bin 12h Key", [Bin12hKey],
+            -- Bin labels
+            "Bin 15m Label", [Bin15mLabel],
+            "Bin 30m Label", [Bin30mLabel],
+            "Bin 1h Label", [Bin1hLabel],
+            "Bin 6h Label", [Bin6hLabel],
+            "Bin 12h Label", [Bin12hLabel],
+            "Bin 12h Name", [Bin12hName],
+            -- Periods
+            "Period of Day Name", [PeriodOfDayName],
+            "Period of Day Name Sort", [PeriodOfDayNameSort],
+            "12 Hour Period Name", [TwelveHourPeriodName],
+            "12 Hour Bin", [TwelveHourBin],
+            "12 Hour Bin Sort", [TwelveHourBinSort],
+            "6 Hour Period Name", [SixHourPeriodName],
+            "6 Hour Bin", [SixHourBin],
+            "6 Hour Bin Sort", [SixHourBinSort],
+            "30 Minute Period Name", [ThirtyMinutePeriodName],
+            "30 Minute Bin", [ThirtyMinuteBin],
+            "30 Minute Bin Sort", [ThirtyMinuteBinSort],
+            "15 Minute Period Name", [FifteenMinutePeriodName],
+            "15 Minute Bin", [FifteenMinuteBin],
+            "15 Minute Bin Sort", [FifteenMinuteBinSort]
+        )
+
+-- Preview
+EVALUATE
+    TimeTable.SecondSpaced ( )

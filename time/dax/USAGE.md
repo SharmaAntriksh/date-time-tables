@@ -2,7 +2,9 @@
 
 `TimeTable.dax` builds the time dimension as a DAX calculated table, at second grain (86,400 rows) or minute grain (1,440 rows). It returns the same columns, in the same order and with the same values, as `usp_TimeTable` with labels included (and so as `time.pq`).
 
-`time/tests/test_time_dax.py` checks all four results against `usp_TimeTable`. It needs Power BI Desktop running on Windows (see [Tests](#tests)) and is skipped elsewhere, including CI.
+`TimeTable.udf.dax` packages the same table as DAX user-defined functions (UDFs): see [User-defined functions](#user-defined-functions).
+
+`time/tests/test_time_dax.py` checks all four results of both against `usp_TimeTable`. It needs Power BI Desktop running on Windows (see [Tests](#tests)) and is skipped elsewhere, including CI.
 
 ## Setup
 
@@ -30,6 +32,25 @@ RETURN
 To leave columns out, delete their lines from the list you return; columns you do not return are not calculated.
 
 In the model, sort each label column by its key, e.g. `Period of Day Name` by `Period of Day Name Sort` and `Bin 15m Label` by `Bin 15m Key`.
+
+## User-defined functions
+
+`TimeTable.udf.dax` defines one function per grain and naming style, with no parameters. It needs a Power BI version with DAX user-defined functions (a preview feature at first: turn it on under **File > Options and settings > Options > Preview features** if your version lists it).
+
+| Function | Rows | Columns |
+|---|---|---|
+| `TimeTable.SecondSpaced ( )` | 86,400 | 36, names like `Hour 24` |
+| `TimeTable.SecondPascalCase ( )` | 86,400 | 36, names like `Hour24` |
+| `TimeTable.MinuteSpaced ( )` | 1,440 | 35 (no `Second`), `Time Key` as HHMM |
+| `TimeTable.MinutePascalCase ( )` | 1,440 | 35 (no `Second`), `TimeKey` as HHMM |
+
+`TimeTable.AllSeconds ( )` and `TimeTable.HHMM ( MinuteOfDay )` are helpers the four use.
+
+`TimeTable.udf.dax` is generated from `TimeTable.dax` by `tools/dax_udf/build_udf.py`: make changes in `TimeTable.dax` and rerun the script. `date/tests/test_dax_udf_sync.py` fails, also in CI, when the two disagree.
+
+1. Open **DAX query view**, paste the whole file and run it: the `EVALUATE` at the end previews a table.
+2. Click **Update model with changes** to save the functions in the model.
+3. **Modeling > New table**, e.g. `Time = TimeTable.MinuteSpaced ( )`, then set the `Time` column's data type to **Time**.
 
 ## Columns
 

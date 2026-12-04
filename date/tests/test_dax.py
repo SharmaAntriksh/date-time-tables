@@ -1,11 +1,12 @@
 """
 DAX vs Python tests for the date dimension (optional, Windows only).
 
-Evaluates date/dax/DateTable.dax with the engine of a running Power BI Desktop
-(via tools/dax_runner) and asserts every column matches the standalone Python
-generator (which test_parity.py locks to usp_DateTable), across the same
-configurations as the Power Query tests. Also checks both column-name lists
-(PascalCaseNames and SpacedNames) against usp_DateTable's names and order.
+Evaluates date/dax/DateTable.dax (calculated table) and
+date/dax/DateTable.udf.dax (user-defined functions) with the engine of a
+running Power BI Desktop (via tools/dax_runner) and asserts every column matches
+the standalone Python generator (which test_parity.py locks to usp_DateTable),
+across the same configurations as the Power Query tests. Also checks both
+column-name styles against usp_DateTable's names and order.
 
 Skipped unless Power BI Desktop is running with a report that has at least one
 table (the engine only answers queries in such a model; nothing in it is
@@ -26,6 +27,7 @@ import pytest
 
 _HERE = pathlib.Path(__file__).resolve().parent
 _DAX_FILE = _HERE.parents[0] / "dax" / "DateTable.dax"
+_UDF_FILE = _HERE.parents[0] / "dax" / "DateTable.udf.dax"
 _SQL_FILE = _HERE.parents[0] / "sql-server" / "usp_DateTable.sql"
 sys.path.insert(0, str(_HERE.parents[0] / "python"))
 sys.path.insert(0, str(_HERE.parents[1] / "tools" / "dax_runner"))
@@ -87,6 +89,17 @@ def _dax_expr(cfg, result="PascalCaseNames") -> str:
     return daxquery.set_return(text, result)
 
 
+def _udf_query(cfg, function="DateTable.PascalCase", select=None) -> str:
+    """The function file's DEFINE block with an EVALUATE of the function for cfg
+    (wrapped in SELECTCOLUMNS ( call, <select> ) when select is given)."""
+    text = _UDF_FILE.read_text(encoding="utf-8")
+    define = daxquery.define_block(text)
+    args = ", ".join([_dax_date(cfg["start"]), _dax_date(cfg["end"]), _dax_date(cfg["asof"]), str(cfg["fy"]),
+                      str(cfg["fdow"]), f'"{cfg["wtype"]}"', f'"{cfg["qwt"]}"', str(cfg["tsy"])])
+    call = f"{function} ( {args} )"
+    return f"{define}EVALUATE\n    " + (f"SELECTCOLUMNS ( {call}, {select} )" if select else call) + "\n"
+
+
 def _sql_names():
     sql = _SQL_FILE.read_text(encoding="utf-8")
     block = sql[sql.index("INSERT INTO @Cols (PascalName, SpacedName, Phase) VALUES"):]
@@ -108,6 +121,18 @@ def results(tmp_path_factory):
                                 '"MonthEndDate", [MonthEndDate], "FiscalYearEndDate", [FiscalYearEndDate], '
                                 '"DatePreviousYear", [DatePreviousYear] )')
     queries["Default"] = daxquery.set_vars(_DAX_FILE.read_text(encoding="utf-8"))  # file as shipped
+    # The same through the user-defined functions
+    queries.update({f"F{i}": _udf_query(c) for i, c in enumerate(_CONFIGS)})
+    queries["FSpaced"] = _udf_query(_CONFIGS[0], "DateTable.Spaced")
+    queries["FReversed"] = _udf_query(dict(_CONFIGS[0], start="2024-02-01", end="2024-01-01"))
+    queries["FPastEnd"] = _udf_query(dict(_CONFIGS[0], start="9998-12-01", end="9999-01-01"))
+    queries["FBeforeFW"] = _udf_query(dict(_CONFIGS[0], start="0100-03-01", end="0100-12-31", asof="0100-06-01"))
+    # A function always computes its weekly fiscal columns: it reaches the end of
+    # FW year 9997, and a 9998 date fails even with only calendar columns selected.
+    queries["FLate"] = _udf_query(dict(_CONFIGS[0], start="9997-01-01", end="9997-12-20", asof="9997-06-01"))
+    queries["F9998"] = _udf_query(dict(_CONFIGS[0], start="9998-01-01", end="9998-01-31", asof="9998-01-01"),
+                                  "DateTable.PascalCase", select='"Date", [Date], "Year", [Year]')
+    queries["FDefault"] = _UDF_FILE.read_text(encoding="utf-8")  # file as shipped, header comment and all
     return runner.run(queries)
 
 
@@ -130,10 +155,11 @@ def _canonical(s: pd.Series) -> pd.Series:
     return out.where(s.notna(), "")
 
 
+@pytest.mark.parametrize("variant", ["Q", "F"], ids=["table", "function"])
 @pytest.mark.parametrize("idx", range(len(_CONFIGS)), ids=[c["id"] for c in _CONFIGS])
-def test_dax_matches_python(results, idx):
+def test_dax_matches_python(results, idx, variant):
     cfg = _CONFIGS[idx]
-    dax = results[f"Q{idx}"]
+    dax = results[f"{variant}{idx}"]
     assert isinstance(dax, pd.DataFrame), f"[{cfg['id']}] DAX error: {dax}"
     dax = dax.set_index("Date")
     py = _python(cfg)
@@ -151,26 +177,46 @@ def test_dax_matches_python(results, idx):
     assert not diffs, f"[{cfg['id']}] DAX/Python mismatches:\n  " + "\n  ".join(diffs[:25])
 
 
-def test_column_names_and_order_match_usp_date_table(results):
+@pytest.mark.parametrize("pascal,spaced", [("Q0", "Spaced"), ("F0", "FSpaced")], ids=["table", "function"])
+def test_column_names_and_order_match_usp_date_table(results, pascal, spaced):
     names = _sql_names()
-    assert isinstance(results["Q0"], pd.DataFrame), f"DAX error: {results['Q0']}"
-    assert list(results["Q0"].columns) == [p for p, _ in names]
-    spaced = results["Spaced"]
+    pascal, spaced = results[pascal], results[spaced]
+    assert isinstance(pascal, pd.DataFrame), f"DAX error: {pascal}"
+    assert list(pascal.columns) == [p for p, _ in names]
     assert isinstance(spaced, pd.DataFrame), f"DAX error: {spaced}"
     assert list(spaced.columns) == [s for _, s in names]
-    pd.testing.assert_frame_equal(spaced.set_axis(list(results["Q0"].columns), axis=1), results["Q0"])
+    pd.testing.assert_frame_equal(spaced.set_axis(list(pascal.columns), axis=1), pascal)
 
 
-def test_reversed_range_raises(results):
-    assert "EndDate must be on or after StartDate" in str(results["Reversed"])
+@pytest.mark.parametrize("name", ["Reversed", "FReversed"], ids=["table", "function"])
+def test_reversed_range_raises(results, name):
+    assert "EndDate must be on or after StartDate" in str(results[name])
 
 
-def test_end_date_after_9998_raises(results):
-    assert "EndDate must be on or before 9998-12-31" in str(results["PastEnd"])
+@pytest.mark.parametrize("name", ["PastEnd", "FPastEnd"], ids=["table", "function"])
+def test_end_date_after_9998_raises(results, name):
+    assert "EndDate must be on or before 9998-12-31" in str(results[name])
 
 
-def test_weekly_fiscal_before_year_101_raises(results):
-    assert "Weekly fiscal columns cover fiscal years 101-9997 only" in str(results["BeforeFW"])
+@pytest.mark.parametrize("name,advice", [("BeforeFW", "or leave those columns out."), ("FBeforeFW", "Narrow the date range.")],
+                         ids=["table", "function"])
+def test_weekly_fiscal_before_year_101_raises(results, name, advice):
+    # A function caller cannot leave the weekly fiscal columns out, so its message does not suggest it.
+    err = str(results[name])
+    assert "Weekly fiscal columns cover fiscal years 101-9997 only" in err and advice in err
+    assert name == "BeforeFW" or "leave those columns out" not in err
+
+
+def test_function_reaches_end_of_weekly_fiscal_year_9997(results):
+    df = results["FLate"]
+    assert isinstance(df, pd.DataFrame), f"DAX error: {df}"
+    df = df.sort_values("Date")
+    assert len(df) == 354 and df["Date"].iloc[-1] == "9997-12-20" and df["FWYearNumber"].iloc[-1] == "9997"
+
+
+def test_function_needs_dates_in_weekly_fiscal_range(results):
+    # Unlike the calculated table, selecting only calendar columns does not skip the weekly fiscal ones.
+    assert "Weekly fiscal columns cover fiscal years 101-9997 only. Narrow the date range." in str(results["F9998"])
 
 
 def test_latest_dates_without_weekly_fiscal(results):
@@ -184,8 +230,9 @@ def test_latest_dates_without_weekly_fiscal(results):
     assert len(df) == 365
 
 
-def test_file_as_shipped_evaluates(results):
-    df = results["Default"]
+@pytest.mark.parametrize("name", ["Default", "FDefault"], ids=["table", "function"])
+def test_file_as_shipped_evaluates(results, name):
+    df = results[name]
     assert isinstance(df, pd.DataFrame), f"DAX error: {df}"
     assert df.columns[0] == "Date" and "Day of Week" in df.columns  # spaced names by default
     assert df["Date"].iloc[0] == "2020-01-01" and df["Date"].iloc[-1] == "2030-12-31"

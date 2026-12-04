@@ -1,11 +1,12 @@
 """
 DAX vs SQL Server tests for the time dimension (optional, Windows only).
 
-Evaluates time/dax/TimeTable.dax with the engine of a running Power BI Desktop
-(via tools/dax_runner) and asserts each of its four results (SecondSpaced,
-SecondPascalCase, MinuteSpaced, MinutePascalCase) returns exactly what
-dbo.usp_TimeTable returns for that grain and naming style: same column names,
-same order, same values.
+Evaluates time/dax/TimeTable.dax (calculated table) and
+time/dax/TimeTable.udf.dax (user-defined functions) with the engine of a
+running Power BI Desktop (via tools/dax_runner) and asserts each of their four
+results (SecondSpaced, SecondPascalCase, MinuteSpaced, MinutePascalCase) returns
+exactly what dbo.usp_TimeTable returns for that grain and naming style: same
+column names, same order, same values.
 
 Skipped unless Power BI Desktop is running with a report that has at least one
 table (the engine only answers queries in such a model; nothing in it is
@@ -28,6 +29,7 @@ import pytest
 
 _HERE = pathlib.Path(__file__).resolve().parent
 _DAX_FILE = _HERE.parents[0] / "dax" / "TimeTable.dax"
+_UDF_FILE = _HERE.parents[0] / "dax" / "TimeTable.udf.dax"
 sys.path.insert(0, str(_HERE.parents[1] / "tools" / "dax_runner"))
 import daxquery  # noqa: E402
 
@@ -52,6 +54,10 @@ def dax_results(tmp_path_factory):
     text = _DAX_FILE.read_text(encoding="utf-8")
     queries = {_var(g, s): daxquery.set_return(text, _var(g, s)) for g, s in _CASES}
     queries["Default"] = text
+    udf = _UDF_FILE.read_text(encoding="utf-8")
+    define = daxquery.define_block(udf)
+    queries.update({"F" + _var(g, s): f"{define}EVALUATE\n    TimeTable.{_var(g, s)} ( )\n" for g, s in _CASES})
+    queries["FDefault"] = udf  # file as shipped, header comment and all
     out = daxquery.Runner(tmp_path_factory.mktemp("dax_time")).run(queries)
     for name, df in out.items():
         if isinstance(df, pd.DataFrame):
@@ -93,9 +99,10 @@ def _sql(conn, grain: str, style: str) -> pd.DataFrame:
     return df.sort_values(cols[0]).reset_index(drop=True)
 
 
+@pytest.mark.parametrize("variant", ["", "F"], ids=["table", "function"])
 @pytest.mark.parametrize("grain,style", _CASES, ids=[f"{g}-{s}" for g, s in _CASES])
-def test_dax_matches_sql(dax_results, conn, grain, style):
-    dax = dax_results[_var(grain, style)]
+def test_dax_matches_sql(dax_results, conn, grain, style, variant):
+    dax = dax_results[variant + _var(grain, style)]
     assert isinstance(dax, pd.DataFrame), f"DAX error: {dax}"
     sql = _sql(conn, grain, style)
 
@@ -116,16 +123,18 @@ def test_dax_matches_sql(dax_results, conn, grain, style):
 # Checks that need no SQL Server
 # ---------------------------------------------------------------------------
 
-def test_spaced_and_pascal_case_hold_the_same_data(dax_results):
+@pytest.mark.parametrize("variant", ["", "F"], ids=["table", "function"])
+def test_spaced_and_pascal_case_hold_the_same_data(dax_results, variant):
     for grain in ("Second", "Minute"):
-        spaced, pascal = dax_results[_var(grain, "Spaced")], dax_results[_var(grain, "PascalCase")]
+        spaced, pascal = dax_results[variant + _var(grain, "Spaced")], dax_results[variant + _var(grain, "PascalCase")]
         assert isinstance(spaced, pd.DataFrame) and isinstance(pascal, pd.DataFrame)
         assert "Hour 24" in spaced.columns and "Hour24" in pascal.columns
         pd.testing.assert_frame_equal(spaced.set_axis(list(pascal.columns), axis=1), pascal)
 
 
-def test_minute_grain_is_second_zero_of_each_minute(dax_results):
-    sec, mins = dax_results["SecondPascalCase"], dax_results["MinutePascalCase"]
+@pytest.mark.parametrize("variant", ["", "F"], ids=["table", "function"])
+def test_minute_grain_is_second_zero_of_each_minute(dax_results, variant):
+    sec, mins = dax_results[variant + "SecondPascalCase"], dax_results[variant + "MinutePascalCase"]
     assert len(sec) == 86400 and len(mins) == 1440
     assert "Second" in sec.columns and "Second" not in mins.columns
     top = sec[sec["Second"] == "0"].drop(columns="Second").reset_index(drop=True)
@@ -134,8 +143,9 @@ def test_minute_grain_is_second_zero_of_each_minute(dax_results):
     pd.testing.assert_frame_equal(top.drop(columns="TimeKey"), mins.drop(columns="TimeKey"))
 
 
-def test_golden_rows(dax_results):
-    sec = dax_results["SecondPascalCase"].set_index("TimeSeconds")
+@pytest.mark.parametrize("variant", ["", "F"], ids=["table", "function"])
+def test_golden_rows(dax_results, variant):
+    sec = dax_results[variant + "SecondPascalCase"].set_index("TimeSeconds")
     first, last = sec.loc["0"], sec.loc["86399"]
     assert (first["Time"], first["TimeKey"], first["Hour12Text"], first["PeriodOfDayName"]) == (
         "00:00:00", "0", "12 AM", "Midnight")
@@ -143,7 +153,8 @@ def test_golden_rows(dax_results):
         "23:59:59", "235959", "23:45-24:00", "23:00-23:59", "After Noon")
 
 
-def test_file_as_shipped_evaluates(dax_results):
-    df = dax_results["Default"]
+@pytest.mark.parametrize("name", ["Default", "FDefault"], ids=["table", "function"])
+def test_file_as_shipped_evaluates(dax_results, name):
+    df = dax_results[name]
     assert isinstance(df, pd.DataFrame), f"DAX error: {df}"
     assert df.shape == (86400, 36) and "Hour 24" in df.columns  # second grain, spaced names
