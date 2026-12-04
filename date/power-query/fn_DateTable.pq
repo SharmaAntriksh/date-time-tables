@@ -31,6 +31,9 @@
     optional ColumnNamingStyle as text
 ) as table =>
     let
+        // Names and labels are always English (the SQL and Python versions are
+        // too); without a culture they would follow the report's locale.
+        Culture = "en-US",
         // Shared parameter normalization
         FYStartMonth = List.Max ( { 1, List.Min ( { 12, FiscalStartMonth } ) } ),
         NormWeeklyType =
@@ -47,7 +50,16 @@
         // PHASE 1 — BASE CALENDAR
         // ═══════════════════════════════════════════════════════════════
         ExcelEpoch = #date ( 1899, 12, 30 ),
-        DayCount = Duration.Days ( EndDate - StartDate ) + 1,
+        DayCount =
+            if EndDate < StartDate then
+                error Error.Record (
+                    "Expression.Error",
+                    "EndDate (" & Date.ToText ( EndDate, [ Format = "yyyy-MM-dd" ] )
+                        & ") must be on or after StartDate ("
+                        & Date.ToText ( StartDate, [ Format = "yyyy-MM-dd" ] ) & ")."
+                )
+            else
+                Duration.Days ( EndDate - StartDate ) + 1,
         DateList = List.Dates ( StartDate, DayCount, #duration ( 1, 0, 0, 0 ) ),
         Source = Table.FromColumns ( { DateList }, type table [ Date = date ] ),
         // Core date parts
@@ -76,7 +88,7 @@
         AddMonthName = Table.AddColumn (
             AddSeqDay,
             "MonthName",
-            each Date.MonthName ( [Date] ),
+            each Date.MonthName ( [Date], Culture ),
             type text
         ),
         AddMonthShort = Table.AddColumn (
@@ -88,7 +100,7 @@
         AddDayName = Table.AddColumn (
             AddMonthShort,
             "DayName",
-            each Date.DayOfWeekName ( [Date] ),
+            each Date.DayOfWeekName ( [Date], Culture ),
             type text
         ),
         AddDayShort = Table.AddColumn (
@@ -268,9 +280,9 @@
             AddCalWeekIndex,
             "CalendarWeekDateRange",
             each
-                Date.ToText ( [CalendarWeekStartDate], "MMM dd" )
+                Date.ToText ( [CalendarWeekStartDate], [ Format = "MMM dd", Culture = Culture ] )
                     & " - "
-                    & Date.ToText ( [CalendarWeekEndDate], "MMM dd, yyyy" ),
+                    & Date.ToText ( [CalendarWeekEndDate], [ Format = "MMM dd, yyyy", Culture = Culture ] ),
             type text
         ),
         AsOfDayOfWeek = Date.DayOfWeek ( AsOfDate, Day.Sunday ),
@@ -500,9 +512,9 @@
             AddISOWeekOffset,
             "ISOWeekDateRange",
             each
-                Date.ToText ( [ISOWeekStartDate], "MMM dd" )
+                Date.ToText ( [ISOWeekStartDate], [ Format = "MMM dd", Culture = Culture ] )
                     & " - "
-                    & Date.ToText ( [ISOWeekEndDate], "MMM dd, yyyy" ),
+                    & Date.ToText ( [ISOWeekEndDate], [ Format = "MMM dd, yyyy", Culture = Culture ] ),
             type text
         ),
         // ═══════════════════════════════════════════════════════════════
@@ -558,7 +570,7 @@
         AddFiscalMonthName = Table.AddColumn (
             AddFiscalQuarterLabel,
             "FiscalMonthName",
-            each Date.MonthName ( [Date] ),
+            each Date.MonthName ( [Date], Culture ),
             type text
         ),
         AddFiscalMonthShort = Table.AddColumn (
@@ -682,7 +694,7 @@
         T4 =
             if IncludeWeeklyFiscal then
                 let
-                    FDOW = Number.Mod ( FirstDayOfWeek, 7 ),
+                    FDOW = Number.Mod ( Number.Mod ( FirstDayOfWeek, 7 ) + 7, 7 ),   // 0..6 even for negative input
                     WType = NormWeeklyType,
                     QWT = NormQuarterWeekType,
                     TSY = if TypeStartFiscalYear = 0 then 0 else 1,
@@ -730,9 +742,16 @@
                                     1 - dow
                         in
                             Date.AddDays ( firstDayOfMonth, offset ),
-                    // Build bounds table: FW year -> (start, end)
-                    FWStartYear = List.Min ( Table.Column ( AddFiscalYearOffset, "Year" ) ) - 1,
-                    FWEndYear = List.Max ( Table.Column ( AddFiscalYearOffset, "Year" ) ) + 2,
+                    // Build bounds table: FW year -> (start, end). Must cover every
+                    // table date, the FW year BEFORE the first one in the table
+                    // (Q1 rows read its 52/53-week length for FWDatePreviousMonth/
+                    // Quarter; with a Nov/Dec start and start-year labels, January
+                    // rows are already in FW year Year(StartDate) - 1), and the
+                    // as-of date's FW year (offsets are measured from it even when
+                    // it is outside the table). Limited to FW years 3..9997 like
+                    // usp_DateTable and the Python generator.
+                    FWStartYear = List.Max ( { 3, List.Min ( { Date.Year ( StartDate ), Date.Year ( AsOfDate ) } ) - 2 } ),
+                    FWEndYear = List.Min ( { 9997, List.Max ( { Date.Year ( EndDate ), Date.Year ( AsOfDate ) } ) + 1 } ),
                     YearList = { FWStartYear .. FWEndYear },
                     BoundsTable = List.Transform (
                         YearList,
@@ -745,11 +764,35 @@
                             in
                                 [ FWYear = y, FWStart = s, FWEnd = e ]
                     ),
+                    // FW year number (as text) -> bounds record, for O(1) lookups
+                    BoundsByYear = Record.FromList ( BoundsTable, List.Transform ( YearList, Text.From ) ),
+                    BoundsOf = ( fwYear as number ) as nullable record =>
+                        Record.FieldOrDefault ( BoundsByYear, Text.From ( fwYear ), null ),
+                    // Every table date must fall in a computed FW year (3..9997). Raise one
+                    // clear error otherwise (as the Python generator does), instead of null FW
+                    // years and a cell error in every weekly fiscal column.
+                    FirstUncoveredDate =
+                        if List.IsEmpty ( BoundsTable ) or StartDate < BoundsTable{0}[FWStart] then
+                            StartDate
+                        else if EndDate > List.Last ( BoundsTable )[FWEnd] then
+                            List.Max ( { StartDate, Date.AddDays ( List.Last ( BoundsTable )[FWEnd], 1 ) } )
+                        else
+                            null,
+                    CheckedInput =
+                        if FirstUncoveredDate = null then
+                            AddFiscalYearOffset
+                        else
+                            error Error.Record (
+                                "Expression.Error",
+                                "Weekly fiscal columns cover fiscal years 3-9997 only; "
+                                    & Date.ToText ( FirstUncoveredDate, [ Format = "yyyy-MM-dd" ] )
+                                    & " is outside them. Narrow the date range or disable weekly fiscal."
+                            ),
                     // Date-to-FWYear lookup via hash join
                     DateToFWYear = Table.Buffer (
                         let
                             Expanded = List.Transform (
-                                BoundsTable,
+                                List.Select ( BoundsTable, each [FWEnd] >= StartDate and [FWStart] <= EndDate ),
                                 each
                                     let
                                         b = _,
@@ -783,7 +826,7 @@
                             )
                     ),
                     JoinFWYear = Table.NestedJoin (
-                        AddFiscalYearOffset,
+                        CheckedInput,
                         { "Date" },
                         DateToFWYear,
                         { "Date" },
@@ -896,7 +939,7 @@
                     AddFWWeekDayNameShort = Table.AddColumn (
                         AddFWWeekDayNumber,
                         "FWWeekDayNameShort",
-                        each Text.Start ( Date.DayOfWeekName ( [Date] ), 3 ),
+                        each Text.Start ( Date.DayOfWeekName ( [Date], Culture ), 3 ),
                         type text
                     ),
                     // Week start/end (relative to first_day_of_week)
@@ -992,14 +1035,12 @@
                     ),
                     // Global week index anchor: Excel epoch + FDOW for week boundary alignment
                     FirstWeekReference = Date.AddDays ( #date ( 1900, 12, 30 ), FDOW ),
+                    // Floor division: Number.IntegerDivide truncates toward zero, which
+                    // mis-numbers weeks before FirstWeekReference (pre-1901 dates).
                     AddFWWeekIndex = Table.AddColumn (
                         AddFWEndOfQuarter,
                         "FWWeekIndex",
-                        each Number.IntegerDivide (
-                            Duration.Days ( [Date] - FirstWeekReference ),
-                            7
-                        )
-                            + 1,
+                        each Number.RoundDown ( Duration.Days ( [Date] - FirstWeekReference ) / 7 ) + 1,
                         Int32.Type
                     ),
                     // Labels
@@ -1042,7 +1083,7 @@
                                 is53 = FWIsLongYear ( [FWStartOfYear], [FWEndOfYear] ),
                                 mid  = Date.AddDays ( [FWStartOfMonth], Number.IntegerDivide ( FWMonthLengthDays ( [FWMonthNumber], [FWQuarterNumber], is53 ), 2 ) )
                             in
-                                "FM " & Text.Start ( Date.MonthName ( mid ), 3 ) & " - " & Text.From ( [FWYearNumber] ),
+                                "FM " & Text.Start ( Date.MonthName ( mid, Culture ), 3 ) & " - " & Text.From ( [FWYearNumber] ),
                         type text
                     ),
                     AddFWYearMonthLabel = Table.AddColumn (
@@ -1054,7 +1095,7 @@
                                 mid  = Date.AddDays ( [FWStartOfMonth], Number.IntegerDivide ( FWMonthLengthDays ( [FWMonthNumber], [FWQuarterNumber], is53 ), 2 ) )
                             in
                                 "FM "
-                                    & Text.Start ( Date.MonthName ( mid ), 3 )
+                                    & Text.Start ( Date.MonthName ( mid, Culture ), 3 )
                                     & " "
                                     & Text.From ( Date.Year ( mid ) ),
                         type text
@@ -1064,7 +1105,11 @@
                         let
                             ref = FirstWeekReference
                         in
-                            Number.IntegerDivide ( Duration.Days ( AsOfDate - ref ), 7 ) + 1,
+                            Number.RoundDown ( Duration.Days ( AsOfDate - ref ) / 7 ) + 1,
+                    // The bounds include the as-of date's FW year, except past the
+                    // supported range (e.g. AsOfDate = 9999-12-31): then it is null
+                    // and FWMonthOffset/FWQuarterOffset are null, as in usp_DateTable
+                    // (a calendar-year fallback measured from the wrong year's start).
                     AsOfFWYearNumber =
                         let
                             match = List.Select (
@@ -1072,11 +1117,9 @@
                                 each AsOfDate >= [FWStart] and AsOfDate <= [FWEnd]
                             )
                         in
-                            if List.Count ( match ) > 0 then
-                                match{0}[FWYear]
-                            else
-                                Date.Year ( AsOfDate ),
-                    AsOfFWStartOfYear = FYBoundaryStart ( AsOfFWYearNumber ),
+                            if List.Count ( match ) > 0 then match{0}[FWYear] else null,
+                    AsOfFWStartOfYear =
+                        if AsOfFWYearNumber = null then null else BoundsOf ( AsOfFWYearNumber )[FWStart],
                     AsOfDayOfYear = Duration.Days ( AsOfDate - AsOfFWStartOfYear ) + 1,
                     AsOfWeek = Number.IntegerDivide ( AsOfDayOfYear - 1, 7 ) + 1,
                     AsOfFWQuarter =
@@ -1097,15 +1140,19 @@
                         else
                             3,
                     AsOfFWMonth = ( AsOfFWQuarter - 1 ) * 3 + AsOfMonthInQ,
-                    AsOfFWYearMonthIndex = AsOfFWYearNumber * 12 - 1 + AsOfFWMonth,
-                    AsOfFWYearQuarterIndex = AsOfFWYearNumber * 4 - 1 + AsOfFWQuarter,
+                    // (lazy: the as-of week/month helpers above are only evaluated when
+                    // the as-of FW year exists)
+                    AsOfFWYearMonthIndex =
+                        if AsOfFWYearNumber = null then null else AsOfFWYearNumber * 12 - 1 + AsOfFWMonth,
+                    AsOfFWYearQuarterIndex =
+                        if AsOfFWYearNumber = null then null else AsOfFWYearNumber * 4 - 1 + AsOfFWQuarter,
                     AddFWWeekDateRange = Table.AddColumn (
                         AddFWYearMonthLabel,
                         "FWWeekDateRange",
                         each
-                            Date.ToText ( [FWStartOfWeek], "MMM dd" )
+                            Date.ToText ( [FWStartOfWeek], [ Format = "MMM dd", Culture = Culture ] )
                                 & " - "
-                                & Date.ToText ( [FWEndOfWeek], "MMM dd, yyyy" ),
+                                & Date.ToText ( [FWEndOfWeek], [ Format = "MMM dd, yyyy", Culture = Culture ] ),
                         type text
                     ),
                     AddFWWeekOffset = Table.AddColumn (
@@ -1118,13 +1165,13 @@
                         AddFWWeekOffset,
                         "FWMonthOffset",
                         each [FWMonthIndex] - AsOfFWYearMonthIndex,
-                        Int32.Type
+                        type nullable Int32.Type
                     ),
                     AddFWQuarterOffset = Table.AddColumn (
                         AddFWMonthOffset,
                         "FWQuarterOffset",
                         each [FWQuarterIndex] - AsOfFWYearQuarterIndex,
-                        Int32.Type
+                        type nullable Int32.Type
                     ),
                     // --- FW period duration columns (shared length helpers) ---
                     AddFWMonthDays = Table.AddColumn (
@@ -1165,7 +1212,7 @@
                                 prevBaseWeeks = if prevMInQ = 1 then W1 else if prevMInQ = 2 then W2 else W3,
                                 prevIsQ4 = ( mInQ = 1 and [FWQuarterNumber] = 1 ),
                                 prevFWYear = if prevIsQ4 then [FWYearNumber] - 1 else [FWYearNumber],
-                                prevYearRow = try Table.SelectRows ( BoundsTable, each [FWYear] = prevFWYear ){0} otherwise null,
+                                prevYearRow = BoundsOf ( prevFWYear ),
                                 prevIs53 = if prevYearRow <> null then FWIsLongYear ( prevYearRow[FWStart], prevYearRow[FWEnd] ) else false,
                                 prevExtra = if prevMInQ = 3 and ( if prevIsQ4 then true else [FWQuarterNumber] = 1 ) and prevIs53 then 1 else 0,
                                 prevMonthLen = ( prevBaseWeeks + prevExtra ) * 7,
@@ -1185,7 +1232,7 @@
                             let
                                 prevIsQ4 = [FWQuarterNumber] = 1,
                                 prevFWYear = if prevIsQ4 then [FWYearNumber] - 1 else [FWYearNumber],
-                                prevYearRow = try Table.SelectRows ( BoundsTable, each [FWYear] = prevFWYear ){0} otherwise null,
+                                prevYearRow = BoundsOf ( prevFWYear ),
                                 prevIs53 = if prevYearRow <> null then FWIsLongYear ( prevYearRow[FWStart], prevYearRow[FWEnd] ) else false,
                                 prevQtrLen = if prevIsQ4 and prevIs53 then 98 else 91,
                                 is53Week = FWIsLongYear ( [FWStartOfYear], [FWEndOfYear] ),

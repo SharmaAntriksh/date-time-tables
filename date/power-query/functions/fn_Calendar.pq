@@ -11,10 +11,21 @@
 ( StartDate as date, EndDate as date, AsOfDate as date ) as table =>
     let
 
+        // Names and labels are always English ("en-US"), as in the SQL and Python
+        // versions; without a culture they would follow the report's locale.
         // Excel serial-date epoch (1899-12-30) — intentional Lotus 1-2-3 leap-year bug
         ExcelEpoch = #date ( 1899, 12, 30 ),
         // Generate date list
-        DayCount = Duration.Days ( EndDate - StartDate ) + 1,
+        DayCount =
+            if EndDate < StartDate then
+                error Error.Record (
+                    "Expression.Error",
+                    "EndDate (" & Date.ToText ( EndDate, [ Format = "yyyy-MM-dd" ] )
+                        & ") must be on or after StartDate ("
+                        & Date.ToText ( StartDate, [ Format = "yyyy-MM-dd" ] ) & ")."
+                )
+            else
+                Duration.Days ( EndDate - StartDate ) + 1,
         DateList = List.Dates ( StartDate, DayCount, #duration ( 1, 0, 0, 0 ) ),
         // Build base table
         Source = Table.FromColumns ( { DateList }, type table [ Date = date ] ),
@@ -46,7 +57,7 @@
         AddMonthName = Table.AddColumn (
             AddSeqDay,
             "MonthName",
-            each Date.MonthName ( [Date] ),
+            each Date.MonthName ( [Date], "en-US" ),
             type text
         ),
         AddMonthShort = Table.AddColumn (
@@ -58,7 +69,7 @@
         AddDayName = Table.AddColumn (
             AddMonthShort,
             "DayName",
-            each Date.DayOfWeekName ( [Date] ),
+            each Date.DayOfWeekName ( [Date], "en-US" ),
             type text
         ),
         AddDayShort = Table.AddColumn (
@@ -242,9 +253,9 @@
             AddCalWeekIndex,
             "CalendarWeekDateRange",
             each
-                Date.ToText ( [CalendarWeekStartDate], "MMM dd" )
+                Date.ToText ( [CalendarWeekStartDate], [ Format = "MMM dd", Culture = "en-US" ] )
                     & " - "
-                    & Date.ToText ( [CalendarWeekEndDate], "MMM dd, yyyy" ),
+                    & Date.ToText ( [CalendarWeekEndDate], [ Format = "MMM dd, yyyy", Culture = "en-US" ] ),
             type text
         ),
 

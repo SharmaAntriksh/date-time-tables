@@ -86,9 +86,9 @@
             AddISOWeekOffset,
             "ISOWeekDateRange",
             each
-                Date.ToText ( [ISOWeekStartDate], "MMM dd" )
+                Date.ToText ( [ISOWeekStartDate], [ Format = "MMM dd", Culture = "en-US" ] )
                     & " - "
-                    & Date.ToText ( [ISOWeekEndDate], "MMM dd, yyyy" ),
+                    & Date.ToText ( [ISOWeekEndDate], [ Format = "MMM dd, yyyy", Culture = "en-US" ] ),
             type text
         )
     in

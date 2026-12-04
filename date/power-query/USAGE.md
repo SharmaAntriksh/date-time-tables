@@ -12,6 +12,9 @@ Two options: **modular** (five queries wired together) or **standalone** (single
 | `functions/fn_WeeklyFiscal.pq` | Weekly fiscal (4-4-5) columns |
 | `functions/fn_Orchestrate.pq` | Orchestrator - calls the above in sequence |
 | `fn_DateTable.pq` | Standalone alternative - all logic in one file |
+| `Date Table.pbix` | Example report. It keeps its own copy of the queries, which may lag the `.pq` files: paste the current code into its queries before relying on it |
+
+`date/tests/test_power_query.py` checks both options against the Python generator (and, through it, `usp_DateTable`) using the mashup engine bundled with Power BI Desktop. It runs on Windows with Power BI Desktop installed (`pytest -q date/tests/test_power_query.py`; set `PBI_DESKTOP_BIN` if it is not in the default folder) and is skipped elsewhere, including CI.
 
 ## Setup
 
@@ -40,6 +43,8 @@ Two options: **modular** (five queries wired together) or **standalone** (single
 | QuarterWeekType | text | *(required)* | `"445"`, `"454"`, or `"544"` |
 | TypeStartFiscalYear | number | *(required)* | 0=start-year, 1=end-year labeling |
 | ColumnNamingStyle | text (optional) | `"Spaced"` | `"Spaced"` or `"PascalCase"` |
+
+`AsOfDate` may lie outside the date range: offsets are still measured from it. Weekly fiscal years are computed for FW years 3-9997 only; for an `AsOfDate` beyond them (e.g. 9999-12-31) `FWMonthOffset` and `FWQuarterOffset` are null, as in `usp_DateTable`. Month and day names and the week date-range labels are always English, whatever the report's locale. An `EndDate` before `StartDate` raises an error.
 
 ## Usage
 
@@ -227,8 +232,8 @@ Only present when `IncludeWeeklyFiscal = true`.
 | FW Month Label | FWMonthLabel | text | "FM Apr - 2025" |
 | FW Year Month Label | FWYearMonthLabel | text | "FM Apr 2025" |
 | FW Week Offset | FWWeekOffset | int | WF weeks from AsOfDate |
-| FW Month Offset | FWMonthOffset | int | WF months from AsOfDate |
-| FW Quarter Offset | FWQuarterOffset | int | WF quarters from AsOfDate |
+| FW Month Offset | FWMonthOffset | int | WF months from AsOfDate (null if AsOfDate is outside FW years 3-9997) |
+| FW Quarter Offset | FWQuarterOffset | int | WF quarters from AsOfDate (null if AsOfDate is outside FW years 3-9997) |
 | FW Month Days | FWMonthDays | int | Days in the WF month (28 or 35) |
 | FW Quarter Days | FWQuarterDays | int | Days in the WF quarter (91 or 98) |
 | FW Year Days | FWYearDays | int | Days in the WF year (364 or 371) |

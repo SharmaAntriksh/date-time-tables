@@ -22,7 +22,7 @@ date-time-tables/
 │   ├── power-query/
 │   │   ├── functions/       # Modular building blocks + orchestrator
 │   │   └── fn_DateTable.pq  # Standalone (all logic in one file)
-│   └── tests/               # Python generator + SQL vs Python parity tests (pytest)
+│   └── tests/               # Python generator, SQL vs Python parity, Power Query vs Python (pytest)
 └── time/
     ├── python/              # Standalone Python generator
     ├── sql-server/          # T-SQL stored procedure
@@ -76,7 +76,7 @@ EXEC dbo.usp_TimeTable @Grain = 'Minute';
 
 ### Power Query
 
-Import `fn_DateTable.pq` (standalone) or the modular functions in `functions/` (`fn_Calendar.pq`, `fn_ISOWeeks.pq`, `fn_Fiscal.pq`, `fn_WeeklyFiscal.pq`, `fn_Orchestrate.pq`) into Power BI or Excel. See the included `Date Table.pbix` for a working example.
+Import `fn_DateTable.pq` (standalone) or the modular functions in `functions/` (`fn_Calendar.pq`, `fn_ISOWeeks.pq`, `fn_Fiscal.pq`, `fn_WeeklyFiscal.pq`, `fn_Orchestrate.pq`) into Power BI or Excel. See the included `Date Table.pbix` for a working example. The `.pbix` keeps its own copy of the queries and may lag the `.pq` files; paste the current `.pq` code into its queries (Advanced Editor) before relying on it.
 
 ## Parameters
 

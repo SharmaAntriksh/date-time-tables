@@ -443,6 +443,30 @@ HAVING SUM(CASE WHEN FWMonthOffset   IS NOT NULL THEN 1 ELSE 0 END) > 0
     OR SUM(CASE WHEN FWQuarterOffset IS NOT NULL THEN 1 ELSE 0 END) > 0
     OR SUM(CASE WHEN FWWeekOffset    IS NULL     THEN 1 ELSE 0 END) > 0;
 
+-- E.L1: names are English whatever the caller's session language (the
+--       procedure sets us_english internally) and that language is restored.
+--       The script's own language is saved and restored even if the EXEC fails.
+DECLARE @savedLanguage sysname = @@LANGUAGE;
+SET LANGUAGE German;
+BEGIN TRY
+    EXEC dbo.usp_DateTable
+        @StartDate='2024-05-01', @EndDate='2024-05-07', @AsOfDate='2024-05-01',
+        @IncludeWeeklyFiscal=1, @ColumnNamingStyle='PascalCase', @OutputTable='dbo.DimDate_Test';
+    IF @@LANGUAGE <> N'Deutsch'
+        INSERT INTO #Fail VALUES ('E.L1: caller session language restored', @@LANGUAGE);
+END TRY
+BEGIN CATCH
+    INSERT INTO #Fail VALUES ('E.L1: runs under a German session', 'error: ' + ERROR_MESSAGE());
+END CATCH;
+SET LANGUAGE @savedLanguage;
+INSERT INTO #Fail
+SELECT 'E.L1: English names under a German session',
+       CONCAT(MonthName, ' / ', DayName, ' / ', CalendarWeekDateRange, ' / ', FWWeekDayNameShort)
+FROM dbo.DimDate_Test
+WHERE [Date] = '2024-05-01'
+  AND NOT (MonthName = 'May' AND DayName = 'Wednesday' AND MonthYear = 'May 2024'
+           AND CalendarWeekDateRange = 'Apr 28 - May 04, 2024' AND FWWeekDayNameShort = 'Wed');
+
 ---------------------------------------------------------------------
 -- CONFIG F: weekly fiscal over > 200 years (a recursive CTE capped at
 --           MAXRECURSION 200 used to fail here with error 530).

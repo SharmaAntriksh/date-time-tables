@@ -78,7 +78,7 @@
         AddFiscalMonthName = Table.AddColumn (
             AddFiscalQuarterLabel,
             "FiscalMonthName",
-            each Date.MonthName ( [Date] ),
+            each Date.MonthName ( [Date], "en-US" ),   // English, any locale
             type text
         ),
 
